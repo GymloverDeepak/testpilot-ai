@@ -1,0 +1,93 @@
+/* Tailwind CSS v4: a single import replaces the old @tailwind directives. */
+@import 'tailwindcss';
+
+/*
+ * Design tokens. Every value here becomes a Tailwind utility,
+ * e.g. --color-navy-850 -> bg-navy-850, --shadow-card -> shadow-card.
+ */
+@theme {
+  --font-sans: 'Inter', 'Segoe UI Variable Text', 'Segoe UI', ui-sans-serif, system-ui, -apple-system,
+    Roboto, sans-serif;
+
+  /* Dark navy surfaces, darkest (page) to lightest (borders). */
+  --color-navy-950: #050a17;
+  --color-navy-900: #08101f;
+  --color-navy-850: #0c162b;
+  --color-navy-800: #111d36;
+  --color-navy-700: #1a2744;
+  --color-navy-600: #26355a;
+
+  /* Electric blue brand accent. */
+  --color-primary-300: #8ab8ff;
+  --color-primary-400: #4d94ff;
+  --color-primary-500: #2f7bff;
+  --color-primary-600: #1f63e6;
+  --color-primary-700: #1a4fb8;
+
+  /* Chart colors (validated for contrast on the card surface). */
+  --color-chart-pass: #0aac23;
+  --color-chart-fail: #dc3c3d;
+
+  --shadow-card: inset 0 1px 0 0 rgb(255 255 255 / 0.03), 0 12px 32px -16px rgb(0 0 0 / 0.7);
+  --shadow-glow: 0 8px 24px -8px rgb(47 123 255 / 0.55);
+
+  --animate-fade-in: fade-in 0.35s ease-out both;
+  --animate-slide-in: slide-in 0.25s ease-out both;
+
+  @keyframes fade-in {
+    from {
+      opacity: 0;
+      transform: translateY(6px);
+    }
+    to {
+      opacity: 1;
+      transform: none;
+    }
+  }
+
+  @keyframes slide-in {
+    from {
+      transform: translateX(-100%);
+    }
+    to {
+      transform: none;
+    }
+  }
+}
+
+@layer base {
+  html {
+    color-scheme: dark;
+  }
+
+  body {
+    @apply min-h-screen bg-navy-950 text-slate-200 antialiased;
+    /* Subtle blue glow at the top of the page. */
+    background-image: radial-gradient(
+      ellipse 80% 50% at 50% -10%,
+      rgb(47 123 255 / 0.12),
+      transparent 70%
+    );
+    background-attachment: fixed;
+  }
+
+  /* Tailwind v4 resets the button cursor to default; restore the pointer. */
+  button:not(:disabled),
+  [role='button']:not(:disabled) {
+    cursor: pointer;
+  }
+
+  :focus-visible {
+    @apply outline-2 outline-offset-2 outline-primary-400;
+  }
+
+  ::selection {
+    @apply bg-primary-500/40 text-white;
+  }
+
+  /* Thin, dark scrollbars. */
+  * {
+    scrollbar-width: thin;
+    scrollbar-color: var(--color-navy-600) transparent;
+  }
+}

@@ -1,0 +1,47 @@
+# Dependencies
+node_modules/
+
+# Environment variables (never commit real secrets)
+.env
+.env.*
+!.env.example
+
+# Build output
+dist/
+build/
+
+# Logs
+logs/
+*.log
+npm-debug.log*
+
+# Playwright (later phases)
+test-results/
+playwright-report/
+playwright/.cache/
+
+# Editor / OS
+.vscode/*
+!.vscode/extensions.json
+.idea/
+.DS_Store
+Thumbs.db
+
+# Server data: SQLite database and uploaded documents (Phase 3)
+server/data/
+*.db
+*.db-wal
+*.db-shm
+*.sqlite
+*.sqlite3
+uploads/
+
+# Local artefacts never to publish
+*.backup*.db
+*.crdownload
+coverage/
+.vite/
+*.local
+*.pem
+*.key
+.claude/
