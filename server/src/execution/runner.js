@@ -43,6 +43,7 @@ class TestTimeoutError extends Error {}
 async function runOne(browser, { adapter, scenario, testCase, targetUrl, settings, screenshotFile }) {
   const origin = adapter.origin(targetUrl);
   const t = createTestContext(testCase, origin);
+  t.targetUrl = targetUrl; // the project's application URL (may include a path)
   const started = Date.now();
   const blockedHosts = new Map();
 

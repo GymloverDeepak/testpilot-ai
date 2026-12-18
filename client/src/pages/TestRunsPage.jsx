@@ -20,7 +20,7 @@ import { formatRunDuration } from '../utils/testRunMeta.js';
 const POLL_MS = 1500;
 
 /** What will happen when the selected project's approved test cases run. */
-function PlanCard({ plan, loading, error, onRun, starting, runBlocked, includeAll, onIncludeAll }) {
+function PlanCard({ plan, loading, error, onRun, onRunOne, starting, runBlocked, includeAll, onIncludeAll }) {
   if (loading) return <Card><LoadingState label="Checking approved test cases..." className="py-8" /></Card>;
   if (error) {
     return (
@@ -40,14 +40,19 @@ function PlanCard({ plan, loading, error, onRun, starting, runBlocked, includeAl
       <CardHeader
         title="Execution plan"
         description={
-          target.supported
-            ? `Target: ${target.name} (${plan.project.applicationUrl}). Only approved test cases run, each in a new isolated Chromium browser.`
-            : target.message
+          target.supported ? (
+            <>
+              Target: {target.name} ({plan.project.applicationUrl}). Only approved test cases run, each in a new isolated Chromium browser.
+              {target.description && <span className="mt-1 block text-xs text-slate-500">{target.description}</span>}
+            </>
+          ) : (
+            target.message
+          )
         }
         actions={
           <Button
             icon={starting ? undefined : Play}
-            onClick={onRun}
+            onClick={() => onRun()}
             disabled={!runnable || starting || runBlocked}
             title={
               !target.supported
@@ -60,7 +65,7 @@ function PlanCard({ plan, loading, error, onRun, starting, runBlocked, includeAl
             }
           >
             {starting && <Loader2 size={16} className="animate-spin" aria-hidden="true" />}
-            Run Approved Tests
+            {starting ? 'Starting...' : 'Run Approved Tests'}
           </Button>
         }
       />
@@ -118,8 +123,19 @@ function PlanCard({ plan, loading, error, onRun, starting, runBlocked, includeAl
                   </p>
                 </div>
                 {item.action === 'run' ? (
-                  <span className="inline-flex items-center gap-1 text-xs font-medium text-primary-300">
-                    <PlayCircle size={14} aria-hidden="true" /> Will execute
+                  <span className="flex items-center gap-2">
+                    <span className="inline-flex items-center gap-1 text-xs font-medium text-primary-300">
+                      <PlayCircle size={14} aria-hidden="true" /> Will execute
+                    </span>
+                    <Button
+                      variant="secondary"
+                      size="sm"
+                      onClick={() => onRunOne(item.testCaseId)}
+                      disabled={starting || runBlocked}
+                      title={`Run only TC-${item.testCaseId}`}
+                    >
+                      Run<span className="sr-only"> only TC-{item.testCaseId}</span>
+                    </Button>
                   </span>
                 ) : (
                   <StatusBadge status="result-BLOCKED" />
@@ -162,6 +178,7 @@ export default function TestRunsPage() {
   const [activeRun, setActiveRun] = useState(null);
   const [starting, setStarting] = useState(false);
   const [startError, setStartError] = useState('');
+  const [startedNote, setStartedNote] = useState('');
   const [reloadKey, setReloadKey] = useState(0);
   const [includeAll, setIncludeAll] = useState(true);
 
@@ -173,7 +190,8 @@ export default function TestRunsPage() {
   useEffect(() => {
     if (!projectId) return undefined;
     let active = true;
-    setPlan((p) => ({ ...p, loading: true, error: '' }));
+    // Never show or use another project's plan while this one loads.
+    setPlan((p) => ({ loading: true, error: '', data: String(p.data?.project?.id) === projectId ? p.data : null }));
     getExecutionPlan(projectId)
       .then((data) => active && setPlan({ loading: false, error: '', data }))
       .catch((err) => active && setPlan({ loading: false, error: getErrorMessage(err), data: null }));
@@ -197,6 +215,12 @@ export default function TestRunsPage() {
     };
   }, [reloadKey]);
 
+  // Messages about starting a run belong to the project they were shown for.
+  useEffect(() => {
+    setStartError('');
+    setStartedNote('');
+  }, [projectId]);
+
   // Live progress of the active run.
   const activeId = activeRun?.id;
   const activeRunning = activeRun?.status === 'running';
@@ -219,20 +243,34 @@ export default function TestRunsPage() {
     };
   }, [activeId, activeRunning]);
 
-  const handleRun = useCallback(async () => {
-    if (starting || !projectId) return;
-    setStarting(true);
-    setStartError('');
-    try {
-      const run = await startTestRun(projectId, { includeNotApproved: includeAll });
-      setActiveRun(run);
-      setReloadKey((k) => k + 1);
-    } catch (err) {
-      setStartError(getErrorMessage(err));
-    } finally {
-      setStarting(false);
-    }
-  }, [projectId, starting, includeAll]);
+  // testCaseIds: run only these approved test cases; omitted: every approved test case of the project.
+  const handleRun = useCallback(
+    async (testCaseIds) => {
+      if (starting || !projectId) return;
+      if (String(plan.data?.project?.id) !== projectId) {
+        setStartError('The execution plan of this project is still loading. Try again in a moment.');
+        return;
+      }
+      setStarting(true);
+      setStartError('');
+      setStartedNote('');
+      try {
+        const options = testCaseIds?.length ? { testCaseIds } : { includeNotApproved: includeAll };
+        const run = await startTestRun(projectId, options);
+        setActiveRun(run);
+        setStartedNote(
+          `RUN-${run.id} started for ${run.projectName}: ${run.total} test case${run.total === 1 ? '' : 's'} ${testCaseIds?.length ? `(TC-${testCaseIds.join(', TC-')})` : ''}. Progress updates below.`
+        );
+        setReloadKey((k) => k + 1);
+      } catch (err) {
+        setStartError(`Could not start the run: ${getErrorMessage(err)}`);
+        setReloadKey((k) => k + 1); // refresh the plan (e.g. a run started elsewhere, approvals changed)
+      } finally {
+        setStarting(false);
+      }
+    },
+    [projectId, starting, includeAll, plan.data]
+  );
 
   const projectOptions = useMemo(() => projects.map((p) => ({ value: String(p.id), label: p.name })), [projects]);
   const history = runs.data;
@@ -306,7 +344,14 @@ export default function TestRunsPage() {
         </p>
       )}
 
-      {activeRun && (
+      {startedNote && !startError && (
+        <p role="status" className="flex items-start gap-2 rounded-xl border border-primary-400/20 bg-primary-500/5 px-4 py-3 text-sm text-primary-100">
+          <PlayCircle size={16} className="mt-0.5 shrink-0" aria-hidden="true" /> {startedNote}
+        </p>
+      )}
+
+      {/* A running run is always shown (one run at a time); a finished one only on its own project. */}
+      {activeRun && (activeRunning || String(activeRun.projectId) === projectId) && (
         <RunProgress run={activeRun} onOpen={() => navigate(`/test-runs/${activeRun.id}`)} onDismiss={activeRunning ? undefined : () => setActiveRun(null)} />
       )}
 
@@ -318,6 +363,7 @@ export default function TestRunsPage() {
           loading={plan.loading}
           error={plan.error}
           onRun={handleRun}
+          onRunOne={(id) => handleRun([id])}
           starting={starting}
           runBlocked={runInProgress}
           includeAll={includeAll}

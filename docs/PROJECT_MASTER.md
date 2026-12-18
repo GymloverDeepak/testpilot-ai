@@ -441,3 +441,19 @@ Indexes: generations by project and by status; test cases by project and status,
   - no order number or address.
 - Test case definitions unchanged (compared with the backup); no projects, test cases or documents deleted.
 - Backend: 95 tests pass. Client production build passes. Browser check: no console errors.
+
+### Phase 5.2: run fix for any website and dialog positioning (2026-12-18)
+
+- **Run Approved Tests did nothing for the second project:** its application URL (not SauceDemo) had no adapter, so the plan said "not supported", the button stayed disabled and the API answered 422.
+  - Added `server/src/execution/adapters/website.js`, a generic, read-only adapter for any public website, registered after SauceDemo. It has two scenarios:
+    - `website-health`: page load, script errors, broken requests and images, overflow, named sections, navigation links;
+    - `website-navigation`: follows a named same-origin link or menu entry.
+  - Unobservable expectations (for example component names like `StatCard`) are *not verifiable*, so the result is Blocked.
+  - Unmatched test cases are Blocked with `noMatchReason`.
+  - `startRun` re-checks the URL (public, DNS) before starting.
+  - Test Runs page:
+    - clears the previous project's plan when switching projects, and refuses to start until the selected project's plan has loaded;
+    - shows "RUN-n started…" and errors;
+    - shows a finished run only on its own project;
+    - adds a per-test-case **Run** button.
+- **Bulk confirmation dialog off-screen:** the page wrapper animates `transform` (fade-in, fill mode `both`), which made it the containing block of the `position: fixed` overlay, so dialogs were centred within the whole page height. `Modal` now renders through a React portal into `document.body`. Its body scrolls internally (`min-h-0`), and its height is capped with `90dvh`.

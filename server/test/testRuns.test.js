@@ -21,6 +21,7 @@ const { waitForActiveRun } = await import('../src/services/testRun.service.js');
 const { planTestCase } = await import('../src/execution/planner.js');
 const { quotedPhrases, summarizeOutcome } = await import('../src/execution/testContext.js');
 const { default: saucedemo } = await import('../src/execution/adapters/saucedemo.js');
+const { default: website, sectionNames, navigationTarget } = await import('../src/execution/adapters/website.js');
 
 // Short timeouts keep the timeout test fast.
 env.execution.actionTimeoutMs = 1500;
@@ -51,6 +52,42 @@ function startFixture() {
     server.listen(0, '127.0.0.1', () => resolve(server));
   });
 }
+
+// ----- second fixture: an ordinary website for the generic checks -----
+const SITE_HOME = `<!doctype html><html><head><title>Site</title><meta name="viewport" content="width=device-width"></head><body>
+<header><nav><a href="#features">Features</a> <a href="#install">Install</a> <a href="/settings">Settings</a></nav></header>
+<main><h1>Welcome to the site</h1><p>${'A small landing page used to test generic website checks. '.repeat(3)}</p>
+<img src="/logo.png" alt="logo" width="10" height="10">
+<section id="features"><h2>Features</h2><p>Many features.</p></section>
+<div style="height:1200px"></div>
+<section id="install"><h2>Install</h2><p>Install steps.</p></section></main></body></html>`;
+const SITE_SETTINGS = '<!doctype html><html><head><title>Settings</title></head><body><h1>Settings</h1><p>Settings page of the site with enough text to count as content.</p></body></html>';
+const SITE_BROKEN = `<!doctype html><html><head><title>Broken</title></head><body><h1>Broken home page</h1>
+<p>${'This page has problems that generic checks must report. '.repeat(3)}</p>
+<img src="/missing.png" alt="missing"><div style="width:3000px;height:20px"></div>
+<script>throw new Error('boom from the page');</script></body></html>`;
+// 1x1 transparent PNG
+const PNG = Buffer.from('iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAQAAAC1HAwCAAAAC0lEQVR42mNkYAAAAAYAAjCB0C8AAAAASUVORK5CYII=', 'base64');
+
+function startSite() {
+  return new Promise((resolve) => {
+    const server = http.createServer((req, res) => {
+      const send = (status, type, body) => {
+        res.writeHead(status, { 'content-type': type });
+        res.end(body);
+      };
+      if (req.url === '/') return send(200, 'text/html; charset=utf-8', SITE_HOME);
+      if (req.url === '/settings') return send(200, 'text/html; charset=utf-8', SITE_SETTINGS);
+      if (req.url === '/broken') return send(200, 'text/html; charset=utf-8', SITE_BROKEN);
+      if (req.url === '/logo.png') return send(200, 'image/png', PNG);
+      return send(404, 'text/plain', 'not found');
+    });
+    server.listen(0, '127.0.0.1', () => resolve(server));
+  });
+}
+let site;
+let siteOrigin;
+let unregisterSite;
 
 const fixtureAdapter = () => ({
   id: 'fixture',
@@ -189,12 +226,18 @@ before(async () => {
   fixture = await startFixture();
   fixtureOrigin = `http://127.0.0.1:${fixture.address().port}`;
   unregister = registerAdapterForTests(fixtureAdapter());
+  site = await startSite();
+  siteOrigin = `http://127.0.0.1:${site.address().port}`;
+  // The real generic adapter, limited to the local site (production refuses local addresses).
+  unregisterSite = registerAdapterForTests({ ...website, id: 'website-fixture', publicWebTarget: false, matchesUrl: (url) => url.startsWith(siteOrigin) });
 });
 
 after(async () => {
   await waitForActiveRun();
   unregister?.();
+  unregisterSite?.();
   await new Promise((r) => fixture.close(r));
+  await new Promise((r) => site.close(r));
   await close();
   closeDatabase();
   fs.rmSync(dataDir, { recursive: true, force: true });
@@ -262,15 +305,39 @@ describe('execution plan and safety checks', () => {
     }
   });
 
-  test('targets without reviewed automation are refused; unknown project -> 404', async () => {
-    const projectId = seedProject('https://app.example.com/');
-    seedTestCase(projectId, 'Heading passes');
-    const res = await api(baseUrl, 'POST', `/projects/${projectId}/test-runs`, { json: {} });
+  test('internal targets are refused; other public sites get generic checks; unknown project -> 404', async () => {
+    const internal = seedProject('http://localhost:9/');
+    seedTestCase(internal, 'Heading passes');
+    const res = await api(baseUrl, 'POST', `/projects/${internal}/test-runs`, { json: {} });
     assert.equal(res.status, 422);
     assert.equal(res.body.code, 'TARGET_NOT_SUPPORTED');
-    const plan = await api(baseUrl, 'GET', `/projects/${projectId}/test-runs/plan`);
-    assert.equal(plan.body.data.target.supported, false);
-    assert.equal(plan.body.data.items.length, 0);
+    const internalPlan = await api(baseUrl, 'GET', `/projects/${internal}/test-runs/plan`);
+    assert.equal(internalPlan.body.data.target.supported, false);
+    assert.equal(internalPlan.body.data.items.length, 0);
+
+    const publicSite = seedProject('https://app.example.com/');
+    const home = seedTestCase(publicSite, 'Verify landing page loads correctly');
+    const nav = seedTestCase(publicSite, 'Verify navigation to Settings screen');
+    const bmi = seedTestCase(publicSite, 'Verify BMI calculation result');
+    const plan = (await api(baseUrl, 'GET', `/projects/${publicSite}/test-runs/plan`)).body.data;
+    assert.equal(plan.target.supported, true);
+    assert.equal(plan.target.id, 'website');
+    assert.equal(plan.target.generic, true);
+    assert.match(plan.target.description, /generic, read-only browser checks/);
+    const by = Object.fromEntries(plan.items.map((i) => [i.testCaseId, i]));
+    assert.equal(by[home].scenarioId, 'website-health');
+    assert.equal(by[nav].scenarioId, 'website-navigation');
+    assert.equal(by[bmi].action, 'block');
+    assert.match(by[bmi].reason, /needs automation written for this application/);
+
+    // A host that does not resolve is refused before any browser starts.
+    const gone = seedProject('https://does-not-exist.invalid/');
+    seedTestCase(gone, 'Verify landing page loads correctly');
+    const goneRes = await api(baseUrl, 'POST', `/projects/${gone}/test-runs`, { json: {} });
+    assert.equal(goneRes.status, 422);
+    assert.equal(goneRes.body.code, 'TARGET_NOT_REACHABLE');
+    assert.equal(getDb().prepare('SELECT COUNT(*) AS n FROM test_runs WHERE project_id = ?').get(gone).n, 0);
+
     assert.equal((await api(baseUrl, 'POST', '/projects/999999/test-runs', { json: {} })).status, 404);
   });
 });
@@ -537,6 +604,76 @@ describe('running approved test cases in Chromium', () => {
     assert.match(runRow.error_message, /Interrupted/);
     assert.equal(runRow.skipped, 1);
     assert.equal(getDb().prepare('SELECT status FROM test_run_results WHERE run_id = ?').get(runId).status, 'SKIPPED');
+  });
+});
+
+describe('generic website checks in Chromium', () => {
+  test('section and navigation names are read from the test case', () => {
+    assert.deepEqual(sectionNames('Scroll to verify Features and Install sections render properly'), ['Features', 'Install']);
+    assert.deepEqual(sectionNames('the Pricing section is visible'), ['Pricing']);
+    assert.equal(navigationTarget('Verify navigation to Settings screen'), 'Settings');
+    assert.equal(navigationTarget('Open the About page'), 'About');
+    assert.equal(navigationTarget('Verify BMI calculation'), null);
+  });
+
+  test('one approved test case: only that test case runs', async () => {
+    const pid = seedProject(`${siteOrigin}/`);
+    const home = seedTestCase(pid, 'Verify landing page loads Features and Install sections', 'APPROVED', {
+      expected: 'Web components render correctly without layout overlap or broken assets.',
+    });
+    seedTestCase(pid, 'Verify navigation to Settings screen');
+    const start = await api(baseUrl, 'POST', `/projects/${pid}/test-runs`, { json: { testCaseIds: [home] } });
+    assert.equal(start.status, 202, JSON.stringify(start.body));
+    const done = await waitForRun(start.body.data.id);
+    assert.equal(done.total, 1);
+    const r = done.results[0];
+    assert.equal(r.testCaseId, home);
+    assert.equal(r.status, 'PASSED', JSON.stringify(r.checks));
+    const labels = r.checks.map((c) => c.label);
+    for (const label of ['The page loads (HTTP status below 400)', 'No script errors while loading', 'No broken images', 'No horizontal overflow at phone width (390 px)', 'The "Features" section is present', 'The "Install" section is present']) {
+      assert.ok(labels.includes(label), label);
+    }
+  });
+
+  test('several approved test cases: pass, navigation, not verifiable and not automatable', async () => {
+    const pid = seedProject(`${siteOrigin}/`);
+    const nav = seedTestCase(pid, 'Verify navigation to Settings screen');
+    const missing = seedTestCase(pid, 'Verify navigation to Diet screen');
+    const partial = seedTestCase(pid, 'Verify Home screen renders navigation and statistics', 'APPROVED', {
+      expected: 'Home screen components such as StatCard and navigation links are visible.',
+    });
+    const bmi = seedTestCase(pid, 'Verify BMI calculation result');
+    const pending = seedTestCase(pid, 'Verify landing page loads correctly', 'PENDING');
+    const start = await api(baseUrl, 'POST', `/projects/${pid}/test-runs`, { json: {} });
+    assert.equal(start.status, 202);
+    const done = await waitForRun(start.body.data.id);
+    const by = Object.fromEntries(done.results.map((x) => [x.testCaseId, x]));
+    assert.equal(by[pending], undefined, 'pending test case is not run');
+    assert.equal(by[nav].status, 'PASSED', JSON.stringify(by[nav].checks));
+    assert.equal(by[missing].status, 'BLOCKED');
+    assert.match(by[missing].reason, /No visible link named "Diet"/);
+    assert.equal(by[partial].status, 'BLOCKED');
+    assert.match(by[partial].reason, /StatCard/);
+    assert.ok(by[partial].checks.some((c) => c.label === 'Navigation links are visible' && c.status === 'passed'));
+    assert.equal(by[bmi].status, 'BLOCKED');
+    assert.equal(by[bmi].actualResult, 'Not executed.');
+    assert.deepEqual([done.passed, done.failed, done.blocked], [1, 0, 3]);
+  });
+
+  test('a broken page fails with the observed problems and a screenshot', async () => {
+    const pid = seedProject(`${siteOrigin}/broken`);
+    const id = seedTestCase(pid, 'Verify home page loads correctly', 'APPROVED', { expected: 'The page renders with a responsive layout.' });
+    const start = await api(baseUrl, 'POST', `/projects/${pid}/test-runs`, { json: {} });
+    const done = await waitForRun(start.body.data.id);
+    const r = done.results.find((x) => x.testCaseId === id);
+    assert.equal(r.status, 'FAILED');
+    const failed = r.checks.filter((c) => c.status === 'failed').map((c) => c.label);
+    assert.ok(failed.includes('No script errors while loading'), failed.join());
+    assert.ok(failed.includes('No broken requests to the site (assets, data)'), failed.join());
+    assert.ok(failed.includes('No broken images'), failed.join());
+    assert.ok(failed.includes('No horizontal overflow at desktop width (1280 px)'), failed.join());
+    assert.match(r.errorDetails, /boom from the page/);
+    assert.equal(r.hasScreenshot, true);
   });
 });
 

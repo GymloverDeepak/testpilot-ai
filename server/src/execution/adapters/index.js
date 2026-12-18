@@ -1,8 +1,10 @@
 // Registry of target applications that have reviewed automation. A project can
 // only be executed when its application URL belongs to one of these adapters.
 import saucedemo from './saucedemo.js';
+import website from './website.js';
 
-const adapters = [saucedemo];
+// Order matters: application-specific adapters first, the generic website checks last.
+const adapters = [saucedemo, website];
 
 /** The adapter for an application URL, or null when the target is not supported. */
 export function findAdapter(applicationUrl) {

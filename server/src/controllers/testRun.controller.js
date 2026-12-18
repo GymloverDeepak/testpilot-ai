@@ -15,8 +15,8 @@ export function getCompatibility(req, res) {
   res.json({ success: true, message: 'Execution compatibility checked', data: service.getCompatibility(req.validated.params.id) });
 }
 
-export function startRun(req, res) {
-  const run = service.startRun(req.validated.params.id, req.validated.body);
+export async function startRun(req, res) {
+  const run = await service.startRun(req.validated.params.id, req.validated.body);
   res.status(202).json({ success: true, message: 'Test run started', data: run });
 }
 

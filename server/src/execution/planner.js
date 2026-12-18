@@ -20,7 +20,7 @@ export function planTestCase(adapter, testCase) {
   if (scenario) return { action: 'run', scenario };
   return {
     action: 'block',
-    reason: `No reviewed automation scenario for ${adapter.name} matches this test case. Test it manually or add a scenario.`,
+    reason: adapter.noMatchReason || `No reviewed automation scenario for ${adapter.name} matches this test case. Test it manually or add a scenario.`,
   };
 }
 

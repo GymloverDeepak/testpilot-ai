@@ -198,7 +198,7 @@ The header shows a green **"API online"** status on every page when the frontend
 npm test --prefix server
 ```
 
-The backend has 95 tests (15 for test execution, which drive real Chromium against a local fixture page, never the internet). They cover:
+The backend has 99 tests (19 for test execution, which drive real Chromium against a local fixture page, never the internet). They cover:
 - URL and network safety (SSRF) and the safe HTTP client
 - every project, document and GitHub endpoint
 - upload validation and limits
@@ -353,7 +353,14 @@ How it works and why it is safe:
 - A test passes only when every expectation was checked in the browser. Expectations that cannot be observed on the target make the result Blocked ("partly verified"); unmet ones make it Failed.
 - Each test case runs in a new isolated Chromium context. The browser may only contact the target origin; other requests are blocked and logged.
 - One run at a time (409 `RUN_IN_PROGRESS`); configurable action, navigation and per-test timeouts (`server/.env.example`); runs can be cancelled.
-- Supported target today: **SauceDemo** (`https://www.saucedemo.com/`). Other application URLs get 422 `TARGET_NOT_SUPPORTED`.
+- Targets:
+  - **SauceDemo** (`https://www.saucedemo.com/`): 17 application-specific scenarios.
+  - **Any other public website**: generic, read-only checks.
+    - What they check: page load (HTTP status, visible content), script errors, broken same-origin requests and images, horizontal overflow (desktop and 390 px), named sections ("Features and Install sections") and navigation to a named page through same-origin links or the menu.
+    - What they don't check: forms, sign-in, search, calculations and in-app screens. Those test cases are **Blocked** with the reason, and expectations that can't be observed on the page keep a test from passing.
+    - The URL is checked again (public address, DNS) right before each run.
+  - Internal addresses get 422 `TARGET_NOT_SUPPORTED`; unresolvable hosts get 422 `TARGET_NOT_REACHABLE`.
+- **Run** next to a test case in the execution plan runs only that approved test case (`{ testCaseIds: [id] }`).
 - Screenshots are stored in `server/data/screenshots/` (gitignored) and served only through `GET /api/test-results/:id/screenshot`.
 
 | Method | Path | Purpose |

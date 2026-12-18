@@ -50,7 +50,10 @@ export default function RunProgress({ run, onOpen, onDismiss }) {
           RUN-{run.id} {running ? 'in progress' : 'finished'}
         </h2>
         <StatusBadge status={`run-${run.status}`} />
-        <span className="text-xs text-slate-400">{formatRunDuration(run)}</span>
+        <span className="text-xs text-slate-400">
+          {run.projectName ? `${run.projectName} · ` : ''}
+          {formatRunDuration(run)}
+        </span>
         <div className="ml-auto flex gap-2">
           {onOpen && (
             <Button variant="secondary" size="sm" onClick={onOpen}>

@@ -12,6 +12,7 @@ import * as runs from '../db/testRunRepository.js';
 import { findAdapter, supportedTargets } from '../execution/adapters/index.js';
 import { planTestCase, planTestCases } from '../execution/planner.js';
 import { executeRun } from '../execution/runner.js';
+import { assertSafeApplicationUrl } from '../utils/networkSafety.js';
 
 // One run at a time on this server (enforced through the database status): a run drives a real browser against an external
 // site, so parallel runs would compete for resources and interfere with each other.
@@ -70,7 +71,7 @@ export function getExecutionPlan(projectId) {
   return {
     project: { id: project.id, name: project.name, applicationUrl: project.applicationUrl },
     target: adapter
-      ? { supported: true, id: adapter.id, name: adapter.name, features: adapter.features }
+      ? { supported: true, id: adapter.id, name: adapter.name, description: adapter.description || null, generic: Boolean(adapter.publicWebTarget), features: adapter.features }
       : { supported: false, message: `Automated execution is not available for ${project.applicationUrl}.`, supportedTargets: supportedTargets() },
     counts: {
       approved: counts.APPROVED,
@@ -130,9 +131,19 @@ export function getCompatibility(projectId) {
  * must all be approved test cases of this project). Returns immediately; the run
  * continues in the background and its progress is read with getRun().
  */
-export function startRun(projectId, { testCaseIds, includeNotApproved = false } = {}) {
+export async function startRun(projectId, { testCaseIds, includeNotApproved = false } = {}) {
   const project = requireProject(projectId);
   const adapter = requireAdapter(project);
+  // Generic targets can be any site: re-check right before the browser starts that the URL
+  // is still public (including DNS), as at project creation. Done before the run lock below,
+  // so the check-and-create that follows stays synchronous.
+  if (adapter.publicWebTarget) {
+    try {
+      await assertSafeApplicationUrl(project.applicationUrl);
+    } catch (error) {
+      throw new ApiError(422, `The application URL cannot be tested: ${error.message}`, { code: 'TARGET_NOT_REACHABLE' });
+    }
+  }
 
   if (runs.hasRunningRun()) {
     throw new ApiError(409, 'A test run is already in progress. Wait for it to finish or cancel it.', { code: 'RUN_IN_PROGRESS' });

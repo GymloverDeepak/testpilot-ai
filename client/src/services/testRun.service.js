@@ -21,11 +21,15 @@ export async function getExecutionCompatibility(projectId) {
 }
 
 /**
- * Starts a run of the project's approved test cases. Returns the new run (status "running").
+ * Starts a run of the project's approved test cases (or only `testCaseIds`, which must be approved).
+ * Returns the new run (status "running").
  * includeNotApproved also records the other test cases in the run (never executed) so its report covers all of them.
  */
-export async function startTestRun(projectId, { includeNotApproved = false } = {}) {
-  const { data } = await api.post(`/projects/${id(projectId)}/test-runs`, includeNotApproved ? { includeNotApproved: true } : {});
+export async function startTestRun(projectId, { testCaseIds, includeNotApproved = false } = {}) {
+  const body = {};
+  if (testCaseIds?.length) body.testCaseIds = testCaseIds.map(Number);
+  if (includeNotApproved) body.includeNotApproved = true;
+  const { data } = await api.post(`/projects/${id(projectId)}/test-runs`, body);
   return data.data;
 }
 
