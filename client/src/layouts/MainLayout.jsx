@@ -3,6 +3,7 @@ import { Outlet, useLocation } from 'react-router-dom';
 
 import Sidebar from '../components/layout/Sidebar.jsx';
 import Header from '../components/layout/Header.jsx';
+import ServerWakingBanner from '../components/ServerWakingBanner.jsx';
 import LoadingState from '../components/ui/LoadingState.jsx';
 import { SidebarProvider, useSidebar } from '../context/SidebarContext.jsx';
 import { APP_NAME, APP_VERSION } from '../utils/constants.js';
@@ -25,6 +26,7 @@ function Shell() {
 
       <div className={`flex min-h-screen flex-col transition-[padding] duration-200 ${collapsed ? 'md:pl-20' : 'md:pl-64'}`}>
         <Header />
+        <ServerWakingBanner />
 
         <main className="flex-1 px-4 py-6 sm:px-6 lg:px-8 lg:py-8">
           <div className="mx-auto w-full max-w-7xl">

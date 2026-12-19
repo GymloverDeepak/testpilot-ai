@@ -1,5 +1,10 @@
 import { useCallback, useEffect, useState } from 'react';
 import { getHealth } from '../services/health.service.js';
+import { IS_REMOTE_BACKEND } from '../services/api.js';
+
+const OFFLINE_MESSAGE = IS_REMOTE_BACKEND
+  ? 'Backend is not reachable. It may still be starting; try again in a minute.'
+  : 'Backend is not reachable. Start it with "npm run dev:server".';
 
 /**
  * Checks GET /api/health on mount and then every `intervalMs` (0 disables polling).
@@ -25,7 +30,7 @@ export default function useBackendHealth(intervalMs = 30000) {
       if (isCancelled()) return;
       setState({
         status: 'offline',
-        message: 'Backend is not reachable. Start it with "npm run dev:server".',
+        message: OFFLINE_MESSAGE,
         checkedAt: Date.now(),
       });
     }
