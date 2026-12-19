@@ -10,7 +10,7 @@ import { isUniqueViolation } from '../db/database.js';
 import { deleteProjectScreenshotFiles } from '../db/screenshotStore.js';
 import { findAdapter, supportedTargets } from '../execution/adapters/index.js';
 import { planTestCase, planTestCases } from '../execution/planner.js';
-import { executeRun } from '../execution/runner.js';
+import { executeRun, probeChromium } from '../execution/runner.js';
 import { assertSafeApplicationUrl } from '../utils/networkSafety.js';
 
 // One run at a time on this server (enforced through the database status): a run drives a real browser against an external
@@ -37,8 +37,42 @@ function requireAdapter(project) {
 
 const settingsSnapshot = () => ({ ...env.execution });
 
-/** Public execution settings (no secrets). */
+// Chromium check result, reused for CHROMIUM_CHECK_TTL_MS so status requests do not
+// start a browser each time (memory is tight on small hosting plans).
+const CHROMIUM_CHECK_TTL_MS = 10 * 60 * 1000;
+let chromiumCheck = null; // { result, at }
+let chromiumCheckPending = null;
+
+async function chromiumStatus(runInProgress) {
+  if (chromiumCheck && Date.now() - chromiumCheck.at < CHROMIUM_CHECK_TTL_MS) {
+    return { ...chromiumCheck.result, checkedAt: new Date(chromiumCheck.at).toISOString(), cached: true };
+  }
+  // A run already has a browser open: do not start a second one just for a status check.
+  if (runInProgress) {
+    return { installed: null, launched: null, version: null, error: null, checkedAt: null, cached: false, skipped: 'A test run is in progress.' };
+  }
+  if (!chromiumCheckPending) {
+    chromiumCheckPending = probeChromium()
+      .then((result) => {
+        chromiumCheck = { result, at: Date.now() };
+        return chromiumCheck;
+      })
+      .finally(() => {
+        chromiumCheckPending = null;
+      });
+  }
+  const { result, at } = await chromiumCheckPending;
+  return { ...result, checkedAt: new Date(at).toISOString(), cached: false };
+}
+
+/** Tests only: forget the cached Chromium check. */
+export function resetChromiumCheckForTests() {
+  chromiumCheck = null;
+}
+
+/** Public execution settings (no secrets) and a read-only Chromium check. */
 export async function getExecutionStatus() {
+  const runInProgress = await runs.hasRunningRun();
   return {
     browser: 'chromium',
     headless: env.execution.headless,
@@ -46,7 +80,8 @@ export async function getExecutionStatus() {
     navigationTimeoutMs: env.execution.navigationTimeoutMs,
     testTimeoutMs: env.execution.testTimeoutMs,
     supportedTargets: supportedTargets(),
-    runInProgress: await runs.hasRunningRun(),
+    runInProgress,
+    chromium: await chromiumStatus(runInProgress),
   };
 }
 

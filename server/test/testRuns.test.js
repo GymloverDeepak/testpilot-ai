@@ -17,7 +17,7 @@ const { initDatabase, closeDatabase, getDb, now, storesFilesOnDisk } = await imp
 const { insertProject } = await import('../src/db/projectRepository.js');
 const { registerAdapterForTests } = await import('../src/execution/adapters/index.js');
 const { setBrowserLauncherForTests } = await import('../src/execution/runner.js');
-const { waitForActiveRun } = await import('../src/services/testRun.service.js');
+const { waitForActiveRun, resetChromiumCheckForTests } = await import('../src/services/testRun.service.js');
 const { planTestCase } = await import('../src/execution/planner.js');
 const { quotedPhrases, summarizeOutcome } = await import('../src/execution/testContext.js');
 const { default: saucedemo } = await import('../src/execution/adapters/saucedemo.js');
@@ -820,6 +820,98 @@ describe('dashboard statistics (GET /api/dashboard)', () => {
     assert.equal(after.review.PENDING, dash.review.PENDING - 1);
     assert.equal(after.review.APPROVED, dash.review.APPROVED + 1);
     assert.ok(after.activity.some((e) => e.type === 'test-cases-approved'));
+  });
+});
+
+describe('read-only Chromium check (GET /api/execution/status)', () => {
+  const TABLES = ['projects', 'repository_analyses', 'documents', 'document_texts', 'test_generations', 'test_cases',
+    'test_case_review_history', 'test_runs', 'test_run_results', 'report_exports'];
+  const snapshot = async () => {
+    const out = {};
+    for (const t of TABLES) out[t] = Number((await getDb().prepare(`SELECT COUNT(*) AS n FROM ${t}`).get()).n);
+    return out;
+  };
+
+  test('reports Chromium installed and launchable, opens no page, always closes the browser, writes nothing', async () => {
+    resetChromiumCheckForTests();
+    const { chromium } = await import('playwright');
+    const spy = { launches: 0, contexts: 0, pages: 0, closed: 0 };
+    setBrowserLauncherForTests(async (options) => {
+      spy.launches++;
+      const browser = await chromium.launch(options);
+      const { newContext, newPage, close } = browser;
+      browser.newContext = (...a) => (spy.contexts++, newContext.apply(browser, a));
+      browser.newPage = (...a) => (spy.pages++, newPage.apply(browser, a));
+      browser.close = (...a) => (spy.closed++, close.apply(browser, a));
+      return browser;
+    });
+    try {
+      const before = await snapshot();
+      const res = await api(baseUrl, 'GET', '/execution/status');
+      assert.equal(res.status, 200);
+      const c = res.body.data.chromium;
+      assert.equal(c.installed, true);
+      assert.equal(c.launched, true);
+      assert.match(c.version, /^\d+\.\d+/);
+      assert.equal(c.error, null);
+      assert.equal(c.cached, false);
+      assert.ok(!Number.isNaN(Date.parse(c.checkedAt)));
+      assert.deepEqual(spy, { launches: 1, contexts: 0, pages: 0, closed: 1 }, 'launched once, no context or page, closed');
+
+      // Cached: a second request does not start another browser.
+      const again = (await api(baseUrl, 'GET', '/execution/status')).body.data.chromium;
+      assert.equal(again.cached, true);
+      assert.equal(again.checkedAt, c.checkedAt);
+      assert.equal(spy.launches, 1);
+
+      assert.deepEqual(await snapshot(), before, 'no database rows created, changed or removed');
+    } finally {
+      setBrowserLauncherForTests(null);
+      resetChromiumCheckForTests();
+    }
+  });
+
+  test('a launch failure is reported (HTTP 200, launched: false) instead of failing the request', async () => {
+    resetChromiumCheckForTests();
+    setBrowserLauncherForTests(async () => {
+      throw new Error("browserType.launch: Executable doesn't exist at /ms-playwright/chromium/chrome");
+    });
+    try {
+      const res = await api(baseUrl, 'GET', '/execution/status');
+      assert.equal(res.status, 200);
+      const c = res.body.data.chromium;
+      assert.equal(c.launched, false);
+      assert.equal(c.version, null);
+      assert.match(c.error, /Executable doesn't exist/);
+    } finally {
+      setBrowserLauncherForTests(null);
+      resetChromiumCheckForTests();
+    }
+  });
+
+  test('while a run is in progress no second browser is started', async () => {
+    resetChromiumCheckForTests();
+    let launched = 0;
+    setBrowserLauncherForTests(async () => {
+      launched++;
+      throw new Error('must not launch');
+    });
+    const pid = await seedProject(`${fixtureOrigin}/`);
+    const t = now();
+    const runId = Number((await getDb()
+      .prepare(`INSERT INTO test_runs (project_id, status, browser, target_url, adapter_id, total, created_at, started_at)
+                VALUES (?, 'running', 'chromium', ?, 'fixture', 0, ?, ?) RETURNING id`)
+      .run(pid, `${fixtureOrigin}/`, t, t)).lastInsertRowid);
+    try {
+      const data = (await api(baseUrl, 'GET', '/execution/status')).body.data;
+      assert.equal(data.runInProgress, true);
+      assert.equal(data.chromium.skipped, 'A test run is in progress.');
+      assert.equal(launched, 0);
+    } finally {
+      await getDb().prepare('DELETE FROM test_runs WHERE id = ?').run(runId);
+      setBrowserLauncherForTests(null);
+      resetChromiumCheckForTests();
+    }
   });
 });
 

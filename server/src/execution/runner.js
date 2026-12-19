@@ -4,6 +4,7 @@
 //  - configurable action, navigation and per-test timeouts;
 //  - a full-page screenshot is saved for every failed test (in the database);
 //  - every result records its checks, logs, timing and errors in the database.
+import fs from 'node:fs';
 import { chromium } from 'playwright';
 
 import * as runs from '../db/testRunRepository.js';
@@ -18,6 +19,29 @@ let launchBrowser = defaultLauncher;
 /** Tests only: replace the browser launcher (e.g. to simulate a launch failure). Pass null to restore. */
 export function setBrowserLauncherForTests(fn) {
   launchBrowser = fn || defaultLauncher;
+}
+
+/**
+ * Read-only browser check: is the Chromium executable present, and does it start?
+ * Launches headless Chromium only to read its version, opens no page and no website,
+ * and always closes the browser. Never touches the database.
+ */
+export async function probeChromium() {
+  let installed = false;
+  try {
+    installed = fs.existsSync(chromium.executablePath());
+  } catch {
+    installed = false;
+  }
+  let browser;
+  try {
+    browser = await launchBrowser({ headless: true, timeout: 30000 });
+    return { installed, launched: true, version: browser.version(), error: null };
+  } catch (err) {
+    return { installed, launched: false, version: null, error: conciseError(err) };
+  } finally {
+    if (browser) await browser.close().catch(() => {});
+  }
 }
 
 const ANSI = /\u001b\[[0-9;]*m/g;
