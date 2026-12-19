@@ -13,7 +13,7 @@ import { useTempDataDir, startApp, api } from './helpers.js';
 const dataDir = useTempDataDir('testruns');
 const { default: app } = await import('../src/app.js');
 const { default: env } = await import('../src/config/env.js');
-const { initDatabase, closeDatabase, getDb, now } = await import('../src/db/database.js');
+const { initDatabase, closeDatabase, getDb, now, storesFilesOnDisk } = await import('../src/db/database.js');
 const { insertProject } = await import('../src/db/projectRepository.js');
 const { registerAdapterForTests } = await import('../src/execution/adapters/index.js');
 const { setBrowserLauncherForTests } = await import('../src/execution/runner.js');
@@ -167,9 +167,9 @@ const fixtureAdapter = () => ({
   ],
 });
 
-function seedProject(applicationUrl) {
+async function seedProject(applicationUrl) {
   counter++;
-  return insertProject(
+  return await insertProject(
     {
       name: `Run project ${counter}`,
       githubUrl: `https://github.com/run-owner/repo-${counter}`,
@@ -185,18 +185,17 @@ function seedProject(applicationUrl) {
   );
 }
 
-function seedTestCase(projectId, title, reviewStatus = 'APPROVED', { expected = 'It works.', module = 'Fixture', testData = '', steps = ['Open the page.'] } = {}) {
+async function seedTestCase(projectId, title, reviewStatus = 'APPROVED', { expected = 'It works.', module = 'Fixture', testData = '', steps = ['Open the page.'] } = {}) {
   const t = now();
-  return Number(
-    getDb()
-      .prepare(
-        `INSERT INTO test_cases (project_id, title, module, description, category, priority, preconditions, test_steps_json,
-                                 test_data, expected_result, source_references_json, assumptions_json, confidence, review_status,
-                                 created_at, updated_at)
-         VALUES (?, ?, ?, 'Description.', 'FUNCTIONAL', 'HIGH', '', ?, ?, ?, '[]', '[]', 0.9, ?, ?, ?)`
-      )
-      .run(projectId, title, module, JSON.stringify(steps), testData, expected, reviewStatus, t, t).lastInsertRowid
-  );
+  const info = await getDb()
+    .prepare(
+      `INSERT INTO test_cases (project_id, title, module, description, category, priority, preconditions, test_steps_json,
+                               test_data, expected_result, source_references_json, assumptions_json, confidence, review_status,
+                               created_at, updated_at)
+       VALUES (?, ?, ?, 'Description.', 'FUNCTIONAL', 'HIGH', '', ?, ?, ?, '[]', '[]', 0.9, ?, ?, ?) RETURNING id`
+    )
+    .run(projectId, title, module, JSON.stringify(steps), testData, expected, reviewStatus, t, t);
+  return Number(info.lastInsertRowid);
 }
 
 /** Reads a ZIP (stored or deflated entries) into { name: text } using its central directory. */
@@ -233,7 +232,7 @@ async function waitForRun(runId) {
 }
 
 before(async () => {
-  initDatabase();
+  await initDatabase();
   ({ baseUrl, close } = await startApp(app));
   fixture = await startFixture();
   fixtureOrigin = `http://127.0.0.1:${fixture.address().port}`;
@@ -251,18 +250,18 @@ after(async () => {
   await new Promise((r) => fixture.close(r));
   await new Promise((r) => site.close(r));
   await close();
-  closeDatabase();
+  await closeDatabase();
   fs.rmSync(dataDir, { recursive: true, force: true });
 });
 
 describe('execution plan and safety checks', () => {
   test('the plan contains approved test cases only, with run/blocked decisions', async () => {
-    const projectId = seedProject(`${fixtureOrigin}/`);
-    seedTestCase(projectId, 'Heading passes');
-    seedTestCase(projectId, 'Product search works');
-    seedTestCase(projectId, 'Something nobody automated');
-    seedTestCase(projectId, 'Pending heading passes', 'PENDING');
-    seedTestCase(projectId, 'Rejected heading passes', 'REJECTED');
+    const projectId = await seedProject(`${fixtureOrigin}/`);
+    await seedTestCase(projectId, 'Heading passes');
+    await seedTestCase(projectId, 'Product search works');
+    await seedTestCase(projectId, 'Something nobody automated');
+    await seedTestCase(projectId, 'Pending heading passes', 'PENDING');
+    await seedTestCase(projectId, 'Rejected heading passes', 'REJECTED');
     const res = await api(baseUrl, 'GET', `/projects/${projectId}/test-runs/plan`);
     assert.equal(res.status, 200);
     const plan = res.body.data;
@@ -275,11 +274,11 @@ describe('execution plan and safety checks', () => {
   });
 
   test('compatibility covers every review status and changes nothing', async () => {
-    const projectId = seedProject(`${fixtureOrigin}/`);
-    const pending = seedTestCase(projectId, 'Heading passes', 'PENDING');
-    seedTestCase(projectId, 'Search for products', 'PENDING');
-    seedTestCase(projectId, 'Rejected heading passes', 'REJECTED');
-    const before = getDb().prepare('SELECT id, review_status FROM test_cases WHERE project_id = ? ORDER BY id').all(projectId);
+    const projectId = await seedProject(`${fixtureOrigin}/`);
+    const pending = await seedTestCase(projectId, 'Heading passes', 'PENDING');
+    await seedTestCase(projectId, 'Search for products', 'PENDING');
+    await seedTestCase(projectId, 'Rejected heading passes', 'REJECTED');
+    const before = (await getDb().prepare('SELECT id, review_status FROM test_cases WHERE project_id = ? ORDER BY id').all(projectId));
     const res = await api(baseUrl, 'GET', `/projects/${projectId}/test-runs/compatibility`);
     assert.equal(res.status, 200);
     const data = res.body.data;
@@ -287,17 +286,17 @@ describe('execution plan and safety checks', () => {
     assert.equal(data.items.find((i) => i.testCaseId === pending).action, 'run');
     assert.equal(data.items.find((i) => i.testCaseId === pending).reviewStatus, 'PENDING');
     assert.match(data.items.find((i) => /search/i.test(i.title)).reason, /Not applicable/);
-    assert.deepEqual(getDb().prepare('SELECT id, review_status FROM test_cases WHERE project_id = ? ORDER BY id').all(projectId), before);
-    assert.equal(getDb().prepare('SELECT COUNT(*) AS n FROM test_runs WHERE project_id = ?').get(projectId).n, 0);
+    assert.deepEqual((await getDb().prepare('SELECT id, review_status FROM test_cases WHERE project_id = ? ORDER BY id').all(projectId)), before);
+    assert.equal((await getDb().prepare('SELECT COUNT(*) AS n FROM test_runs WHERE project_id = ?').get(projectId)).n, 0);
     assert.equal((await api(baseUrl, 'GET', '/projects/999999/test-runs/compatibility')).status, 404);
   });
 
   test('pending, rejected and foreign test cases cannot be run; nothing to run -> 400', async () => {
-    const projectId = seedProject(`${fixtureOrigin}/`);
-    const other = seedProject(`${fixtureOrigin}/`);
-    const pending = seedTestCase(projectId, 'Pending passes', 'PENDING');
-    const rejected = seedTestCase(projectId, 'Rejected passes', 'REJECTED');
-    const foreign = seedTestCase(other, 'Foreign passes');
+    const projectId = await seedProject(`${fixtureOrigin}/`);
+    const other = await seedProject(`${fixtureOrigin}/`);
+    const pending = await seedTestCase(projectId, 'Pending passes', 'PENDING');
+    const rejected = await seedTestCase(projectId, 'Rejected passes', 'REJECTED');
+    const foreign = await seedTestCase(other, 'Foreign passes');
 
     const none = await api(baseUrl, 'POST', `/projects/${projectId}/test-runs`, { json: {} });
     assert.equal(none.status, 400);
@@ -310,7 +309,7 @@ describe('execution plan and safety checks', () => {
     }
     const pendingMsg = await api(baseUrl, 'POST', `/projects/${projectId}/test-runs`, { json: { testCaseIds: [pending] } });
     assert.match(pendingMsg.body.message, /pending; only approved test cases can run/);
-    assert.equal(getDb().prepare('SELECT COUNT(*) AS n FROM test_runs WHERE project_id = ?').get(projectId).n, 0, 'no run created');
+    assert.equal((await getDb().prepare('SELECT COUNT(*) AS n FROM test_runs WHERE project_id = ?').get(projectId)).n, 0, 'no run created');
 
     for (const json of [{ testCaseIds: [] }, { testCaseIds: ['1'] }, { extra: true }, { testCaseIds: 5 }]) {
       assert.equal((await api(baseUrl, 'POST', `/projects/${projectId}/test-runs`, { json })).status, 400, JSON.stringify(json));
@@ -318,8 +317,8 @@ describe('execution plan and safety checks', () => {
   });
 
   test('internal targets are refused; other public sites get generic checks; unknown project -> 404', async () => {
-    const internal = seedProject('http://localhost:9/');
-    seedTestCase(internal, 'Heading passes');
+    const internal = await seedProject('http://localhost:9/');
+    await seedTestCase(internal, 'Heading passes');
     const res = await api(baseUrl, 'POST', `/projects/${internal}/test-runs`, { json: {} });
     assert.equal(res.status, 422);
     assert.equal(res.body.code, 'TARGET_NOT_SUPPORTED');
@@ -327,10 +326,10 @@ describe('execution plan and safety checks', () => {
     assert.equal(internalPlan.body.data.target.supported, false);
     assert.equal(internalPlan.body.data.items.length, 0);
 
-    const publicSite = seedProject('https://app.example.com/');
-    const home = seedTestCase(publicSite, 'Verify landing page loads correctly');
-    const nav = seedTestCase(publicSite, 'Verify navigation to Settings screen');
-    const bmi = seedTestCase(publicSite, 'Verify BMI calculation result');
+    const publicSite = await seedProject('https://app.example.com/');
+    const home = await seedTestCase(publicSite, 'Verify landing page loads correctly');
+    const nav = await seedTestCase(publicSite, 'Verify navigation to Settings screen');
+    const bmi = await seedTestCase(publicSite, 'Verify BMI calculation result');
     const plan = (await api(baseUrl, 'GET', `/projects/${publicSite}/test-runs/plan`)).body.data;
     assert.equal(plan.target.supported, true);
     assert.equal(plan.target.id, 'website');
@@ -342,8 +341,8 @@ describe('execution plan and safety checks', () => {
     // No scenario checks a BMI calculation: the fallback looks for the feature and reports what it saw (never passes).
     assert.equal(by[bmi].action, 'run');
     assert.equal(by[bmi].scenarioId, 'website-feature-presence');
-    const boundary = seedTestCase(publicSite, 'Verify error boundary handles runtime errors gracefully', 'APPROVED', { module: 'ErrorBoundary' });
-    const validLogin = seedTestCase(publicSite, 'Verify successful login with valid credentials', 'APPROVED', { module: 'Login' });
+    const boundary = await seedTestCase(publicSite, 'Verify error boundary handles runtime errors gracefully', 'APPROVED', { module: 'ErrorBoundary' });
+    const validLogin = await seedTestCase(publicSite, 'Verify successful login with valid credentials', 'APPROVED', { module: 'Login' });
     const plan2 = (await api(baseUrl, 'GET', `/projects/${publicSite}/test-runs/plan`)).body.data;
     const by2 = Object.fromEntries(plan2.items.map((i) => [i.testCaseId, i]));
     assert.equal(by2[boundary].action, 'block');
@@ -352,12 +351,12 @@ describe('execution plan and safety checks', () => {
     assert.match(by2[validLogin].reason, /stores no passwords/);
 
     // A host that does not resolve is refused before any browser starts.
-    const gone = seedProject('https://does-not-exist.invalid/');
-    seedTestCase(gone, 'Verify landing page loads correctly');
+    const gone = await seedProject('https://does-not-exist.invalid/');
+    await seedTestCase(gone, 'Verify landing page loads correctly');
     const goneRes = await api(baseUrl, 'POST', `/projects/${gone}/test-runs`, { json: {} });
     assert.equal(goneRes.status, 422);
     assert.equal(goneRes.body.code, 'TARGET_NOT_REACHABLE');
-    assert.equal(getDb().prepare('SELECT COUNT(*) AS n FROM test_runs WHERE project_id = ?').get(gone).n, 0);
+    assert.equal((await getDb().prepare('SELECT COUNT(*) AS n FROM test_runs WHERE project_id = ?').get(gone)).n, 0);
 
     assert.equal((await api(baseUrl, 'POST', '/projects/999999/test-runs', { json: {} })).status, 404);
   });
@@ -369,17 +368,17 @@ describe('running approved test cases in Chromium', () => {
   const ids = {};
 
   test('a run executes approved test cases only and records every result', async () => {
-    projectId = seedProject(`${fixtureOrigin}/`);
-    ids.pass = seedTestCase(projectId, 'Heading passes', 'APPROVED', { expected: "The heading 'Fixture Store' is shown." });
-    ids.fail = seedTestCase(projectId, 'Checkout fails');
-    ids.hang = seedTestCase(projectId, 'Button hangs');
-    ids.partial = seedTestCase(projectId, 'Partial check');
-    ids.search = seedTestCase(projectId, 'Search for products');
-    ids.iso1 = seedTestCase(projectId, 'First isolation check');
-    ids.iso2 = seedTestCase(projectId, 'Second isolation check');
-    ids.quoted = seedTestCase(projectId, 'Quoted text passes', 'APPROVED', { expected: "The message 'Order shipped' is shown." });
-    ids.pending = seedTestCase(projectId, 'Pending passes', 'PENDING');
-    ids.rejected = seedTestCase(projectId, 'Rejected passes', 'REJECTED');
+    projectId = await seedProject(`${fixtureOrigin}/`);
+    ids.pass = await seedTestCase(projectId, 'Heading passes', 'APPROVED', { expected: "The heading 'Fixture Store' is shown." });
+    ids.fail = await seedTestCase(projectId, 'Checkout fails');
+    ids.hang = await seedTestCase(projectId, 'Button hangs');
+    ids.partial = await seedTestCase(projectId, 'Partial check');
+    ids.search = await seedTestCase(projectId, 'Search for products');
+    ids.iso1 = await seedTestCase(projectId, 'First isolation check');
+    ids.iso2 = await seedTestCase(projectId, 'Second isolation check');
+    ids.quoted = await seedTestCase(projectId, 'Quoted text passes', 'APPROVED', { expected: "The message 'Order shipped' is shown." });
+    ids.pending = await seedTestCase(projectId, 'Pending passes', 'PENDING');
+    ids.rejected = await seedTestCase(projectId, 'Rejected passes', 'REJECTED');
 
     const start = await api(baseUrl, 'POST', `/projects/${projectId}/test-runs`, { json: {} });
     assert.equal(start.status, 202, JSON.stringify(start.body));
@@ -444,10 +443,15 @@ describe('running approved test cases in Chromium', () => {
     assert.ok(d.logs.some((l) => /Blocked requests to other hosts: external\.example\.invalid/.test(l.message)), 'external request blocked');
     assert.ok(d.logs.some((l) => /Failure screenshot saved/.test(l.message)));
 
-    const row = getDb().prepare('SELECT * FROM test_run_results WHERE id = ?').get(failed.id);
+    const row = (await getDb().prepare('SELECT * FROM test_run_results WHERE id = ?').get(failed.id));
     assert.equal(row.status, 'FAILED');
     assert.ok(JSON.parse(row.logs_json).length > 0);
-    assert.ok(fs.existsSync(path.join(env.screenshotsDir, row.screenshot_file)));
+    if (storesFilesOnDisk()) {
+      assert.ok(fs.existsSync(path.join(env.screenshotsDir, row.screenshot_file)));
+    } else {
+      const shot = await getDb().prepare('SELECT length(data) AS n FROM test_run_screenshots WHERE result_id = ?').get(failed.id);
+      assert.ok(shot && Number(shot.n) > 0, 'screenshot stored in the database');
+    }
 
     const png = await fetch(`${baseUrl}/test-results/${failed.id}/screenshot`);
     assert.equal(png.status, 200);
@@ -461,7 +465,7 @@ describe('running approved test cases in Chromium', () => {
     assert.equal((await api(baseUrl, 'GET', '/test-results/abc/screenshot')).status, 400);
 
     // A tampered stored file name is never served.
-    getDb().prepare("UPDATE test_run_results SET screenshot_file = '../../testpilot.db' WHERE id = ?").run(passed.id);
+    (await getDb().prepare("UPDATE test_run_results SET screenshot_file = '../../testpilot.db' WHERE id = ?").run(passed.id));
     assert.equal((await api(baseUrl, 'GET', `/test-results/${passed.id}/screenshot`)).status, 404);
 
     const list = await api(baseUrl, 'GET', `/test-runs?projectId=${projectId}`);
@@ -471,13 +475,13 @@ describe('running approved test cases in Chromium', () => {
   });
 
   test('includeNotApproved records pending test cases without executing them; reports cover every test case', async () => {
-    const pid = seedProject(`${fixtureOrigin}/`);
-    const pass = seedTestCase(pid, 'Heading passes');
-    const fail = seedTestCase(pid, 'Checkout fails');
-    const blocked = seedTestCase(pid, 'Search for products', 'PENDING');
-    const notApproved = seedTestCase(pid, 'Pending heading passes', 'PENDING');
-    const rejected = seedTestCase(pid, 'Rejected heading passes', 'REJECTED');
-    const reviewBefore = getDb().prepare('SELECT id, review_status FROM test_cases WHERE project_id = ? ORDER BY id').all(pid);
+    const pid = await seedProject(`${fixtureOrigin}/`);
+    const pass = await seedTestCase(pid, 'Heading passes');
+    const fail = await seedTestCase(pid, 'Checkout fails');
+    const blocked = await seedTestCase(pid, 'Search for products', 'PENDING');
+    const notApproved = await seedTestCase(pid, 'Pending heading passes', 'PENDING');
+    const rejected = await seedTestCase(pid, 'Rejected heading passes', 'REJECTED');
+    const reviewBefore = (await getDb().prepare('SELECT id, review_status FROM test_cases WHERE project_id = ? ORDER BY id').all(pid));
 
     const bad = await api(baseUrl, 'POST', `/projects/${pid}/test-runs`, { json: { includeNotApproved: 'yes' } });
     assert.equal(bad.status, 400);
@@ -501,7 +505,7 @@ describe('running approved test cases in Chromium', () => {
       assert.equal(logs.length, 0, 'no browser activity for test cases that were not approved');
     }
     assert.deepEqual([done.passed, done.failed, done.blocked, done.skipped], [1, 1, 1, 2]);
-    assert.deepEqual(getDb().prepare('SELECT id, review_status FROM test_cases WHERE project_id = ? ORDER BY id').all(pid), reviewBefore, 'review status untouched');
+    assert.deepEqual((await getDb().prepare('SELECT id, review_status FROM test_cases WHERE project_id = ? ORDER BY id').all(pid)), reviewBefore, 'review status untouched');
     assert.deepEqual(done.results.map((r) => r.testCaseId), [pass, fail, blocked, notApproved, rejected], 'ordered by test case');
 
     // Latest execution status per test case, separate from review status.
@@ -551,9 +555,9 @@ describe('running approved test cases in Chromium', () => {
   });
 
   test('a test case that stops being approved during the run is skipped', async () => {
-    const pid = seedProject(`${fixtureOrigin}/`);
-    seedTestCase(pid, 'Heading passes');
-    const later = seedTestCase(pid, 'Later heading passes');
+    const pid = await seedProject(`${fixtureOrigin}/`);
+    await seedTestCase(pid, 'Heading passes');
+    const later = await seedTestCase(pid, 'Later heading passes');
     const start = await api(baseUrl, 'POST', `/projects/${pid}/test-runs`, { json: {} });
     assert.equal(start.status, 202);
     const reject = await api(baseUrl, 'POST', `/test-cases/${later}/reject`, { json: {} });
@@ -566,8 +570,8 @@ describe('running approved test cases in Chromium', () => {
   });
 
   test('cancelling a run skips the remaining test cases', async () => {
-    const pid = seedProject(`${fixtureOrigin}/`);
-    for (let i = 0; i < 4; i++) seedTestCase(pid, `Heading passes ${i}`);
+    const pid = await seedProject(`${fixtureOrigin}/`);
+    for (let i = 0; i < 4; i++) await seedTestCase(pid, `Heading passes ${i}`);
     const start = await api(baseUrl, 'POST', `/projects/${pid}/test-runs`, { json: {} });
     const cancel = await api(baseUrl, 'POST', `/test-runs/${start.body.data.id}/cancel`);
     assert.equal(cancel.status, 200);
@@ -579,8 +583,8 @@ describe('running approved test cases in Chromium', () => {
   });
 
   test('if the browser cannot start, nothing is reported as passed', async () => {
-    const pid = seedProject(`${fixtureOrigin}/`);
-    seedTestCase(pid, 'Heading passes');
+    const pid = await seedProject(`${fixtureOrigin}/`);
+    await seedTestCase(pid, 'Heading passes');
     setBrowserLauncherForTests(async () => {
       throw new Error('Executable does not exist at /fake/chrome');
     });
@@ -599,37 +603,41 @@ describe('running approved test cases in Chromium', () => {
 
   test('deleting a project removes its runs, results and screenshots', async () => {
     const folder = path.join(env.screenshotsDir, `project-${projectId}`);
-    assert.ok(fs.existsSync(folder));
+    const onDisk = storesFilesOnDisk();
+    const shots = async () => Number((await getDb().prepare('SELECT COUNT(*) AS n FROM test_run_screenshots s JOIN test_run_results x ON x.id = s.result_id WHERE x.run_id = ?').get(run.id)).n);
+    if (onDisk) assert.ok(fs.existsSync(folder));
+    else assert.ok((await shots()) > 0);
     const res = await api(baseUrl, 'DELETE', `/projects/${projectId}`);
     assert.equal(res.status, 200);
-    assert.equal(fs.existsSync(folder), false);
-    assert.equal(getDb().prepare('SELECT COUNT(*) AS n FROM test_runs WHERE project_id = ?').get(projectId).n, 0);
-    assert.equal(getDb().prepare('SELECT COUNT(*) AS n FROM test_run_results WHERE run_id = ?').get(run.id).n, 0);
+    if (onDisk) assert.equal(fs.existsSync(folder), false);
+    else assert.equal(await shots(), 0);
+    assert.equal((await getDb().prepare('SELECT COUNT(*) AS n FROM test_runs WHERE project_id = ?').get(projectId)).n, 0);
+    assert.equal((await getDb().prepare('SELECT COUNT(*) AS n FROM test_run_results WHERE run_id = ?').get(run.id)).n, 0);
   });
 
-  test('a run left "running" by a stopped server is marked failed on startup', () => {
-    const pid = seedProject(`${fixtureOrigin}/`);
-    const tc = seedTestCase(pid, 'Heading passes');
+  test('a run left "running" by a stopped server is marked failed on startup', async () => {
+    const pid = await seedProject(`${fixtureOrigin}/`);
+    const tc = await seedTestCase(pid, 'Heading passes');
     const t = now();
-    const runId = getDb()
+    const runId = Number((await getDb()
       .prepare(`INSERT INTO test_runs (project_id, status, browser, target_url, adapter_id, total, created_at, started_at)
-                VALUES (?, 'running', 'chromium', ?, 'fixture', 1, ?, ?)`)
-      .run(pid, `${fixtureOrigin}/`, t, t).lastInsertRowid;
-    getDb()
+                VALUES (?, 'running', 'chromium', ?, 'fixture', 1, ?, ?) RETURNING id`)
+      .run(pid, `${fixtureOrigin}/`, t, t)).lastInsertRowid);
+    await getDb()
       .prepare(`INSERT INTO test_run_results (run_id, test_case_id, position, status, title, expected_result) VALUES (?, ?, 1, 'QUEUED', 'x', 'y')`)
       .run(runId, tc);
-    closeDatabase();
-    initDatabase();
-    const runRow = getDb().prepare('SELECT * FROM test_runs WHERE id = ?').get(runId);
+    await closeDatabase();
+    await initDatabase();
+    const runRow = (await getDb().prepare('SELECT * FROM test_runs WHERE id = ?').get(runId));
     assert.equal(runRow.status, 'failed');
     assert.match(runRow.error_message, /Interrupted/);
     assert.equal(runRow.skipped, 1);
-    assert.equal(getDb().prepare('SELECT status FROM test_run_results WHERE run_id = ?').get(runId).status, 'SKIPPED');
+    assert.equal((await getDb().prepare('SELECT status FROM test_run_results WHERE run_id = ?').get(runId)).status, 'SKIPPED');
   });
 });
 
 describe('generic website checks in Chromium', () => {
-  test('section and navigation names are read from the test case', () => {
+  test('section and navigation names are read from the test case', async () => {
     assert.deepEqual(sectionNames('Scroll to verify Features and Install sections render properly'), ['Features', 'Install']);
     assert.deepEqual(sectionNames('the Pricing section is visible'), ['Pricing']);
     assert.equal(navigationTarget('Verify navigation to Settings screen'), 'Settings');
@@ -638,11 +646,11 @@ describe('generic website checks in Chromium', () => {
   });
 
   test('one approved test case: only that test case runs', async () => {
-    const pid = seedProject(`${siteOrigin}/`);
-    const home = seedTestCase(pid, 'Verify landing page loads Features and Install sections', 'APPROVED', {
+    const pid = await seedProject(`${siteOrigin}/`);
+    const home = await seedTestCase(pid, 'Verify landing page loads Features and Install sections', 'APPROVED', {
       expected: 'Web components render correctly without layout overlap or broken assets.',
     });
-    seedTestCase(pid, 'Verify navigation to Settings screen');
+    await seedTestCase(pid, 'Verify navigation to Settings screen');
     const start = await api(baseUrl, 'POST', `/projects/${pid}/test-runs`, { json: { testCaseIds: [home] } });
     assert.equal(start.status, 202, JSON.stringify(start.body));
     const done = await waitForRun(start.body.data.id);
@@ -657,14 +665,14 @@ describe('generic website checks in Chromium', () => {
   });
 
   test('several approved test cases: pass, navigation, not verifiable and not automatable', async () => {
-    const pid = seedProject(`${siteOrigin}/`);
-    const nav = seedTestCase(pid, 'Verify navigation to Settings screen');
-    const missing = seedTestCase(pid, 'Verify navigation to Diet screen');
-    const partial = seedTestCase(pid, 'Verify Home screen renders navigation and statistics', 'APPROVED', {
+    const pid = await seedProject(`${siteOrigin}/`);
+    const nav = await seedTestCase(pid, 'Verify navigation to Settings screen');
+    const missing = await seedTestCase(pid, 'Verify navigation to Diet screen');
+    const partial = await seedTestCase(pid, 'Verify Home screen renders navigation and statistics', 'APPROVED', {
       expected: 'Home screen components such as StatCard and navigation links are visible.',
     });
-    const bmi = seedTestCase(pid, 'Verify BMI calculation result');
-    const pending = seedTestCase(pid, 'Verify landing page loads correctly', 'PENDING');
+    const bmi = await seedTestCase(pid, 'Verify BMI calculation result');
+    const pending = await seedTestCase(pid, 'Verify landing page loads correctly', 'PENDING');
     const start = await api(baseUrl, 'POST', `/projects/${pid}/test-runs`, { json: {} });
     assert.equal(start.status, 202);
     const done = await waitForRun(start.body.data.id);
@@ -683,22 +691,22 @@ describe('generic website checks in Chromium', () => {
   });
 
   test('sign-in form, invalid credentials, protected route and number field are really checked', async () => {
-    const pid = seedProject(`${siteOrigin}/login`);
-    const form = seedTestCase(pid, 'Verify Login page renders correctly with username and password fields', 'APPROVED', {
+    const pid = await seedProject(`${siteOrigin}/login`);
+    const form = await seedTestCase(pid, 'Verify Login page renders correctly with username and password fields', 'APPROVED', {
       module: 'Login',
       expected: 'Username field, password field, and login button are visible and properly aligned',
     });
-    const bad = seedTestCase(pid, 'Verify error handling on login with invalid credentials', 'APPROVED', {
+    const bad = await seedTestCase(pid, 'Verify error handling on login with invalid credentials', 'APPROVED', {
       module: 'Login',
       expected: 'An appropriate error message is displayed and access is denied',
       testData: 'Username: wrong_user; Password: wrong_password',
     });
-    const priv = seedTestCase(pid, 'Verify access restriction to private routes without authentication', 'APPROVED', {
+    const priv = await seedTestCase(pid, 'Verify access restriction to private routes without authentication', 'APPROVED', {
       module: 'PrivateRoute',
       expected: 'User is redirected to the login page',
       steps: ['Open /app directly in the browser address bar'],
     });
-    const behind = seedTestCase(pid, 'Verify Tax Receipt Form renders input fields', 'APPROVED', { module: 'TaxReceiptForm', expected: 'Fields are visible.' });
+    const behind = await seedTestCase(pid, 'Verify Tax Receipt Form renders input fields', 'APPROVED', { module: 'TaxReceiptForm', expected: 'Fields are visible.' });
     const done = await waitForRun((await api(baseUrl, 'POST', `/projects/${pid}/test-runs`, { json: {} })).body.data.id);
     const by = Object.fromEntries(done.results.map((x) => [x.testCaseId, x]));
     assert.equal(by[form].status, 'PASSED', JSON.stringify(by[form].checks));
@@ -711,17 +719,17 @@ describe('generic website checks in Chromium', () => {
     assert.match(by[behind].reason, /Not reachable without signing in/);
 
     // A CAPTCHA is never solved: the sign-in attempt is not made.
-    const cp = seedProject(`${siteOrigin}/captcha-login`);
-    const cbad = seedTestCase(cp, 'Verify error handling on login with invalid credentials', 'APPROVED', { module: 'Login' });
+    const cp = await seedProject(`${siteOrigin}/captcha-login`);
+    const cbad = await seedTestCase(cp, 'Verify error handling on login with invalid credentials', 'APPROVED', { module: 'Login' });
     const cdone = await waitForRun((await api(baseUrl, 'POST', `/projects/${cp}/test-runs`, { json: {} })).body.data.id);
     const cr = cdone.results.find((x) => x.testCaseId === cbad);
     assert.equal(cr.status, 'BLOCKED');
     assert.match(cr.reason, /requires a CAPTCHA/);
 
     // Number field: -50 is typed (not submitted) and rejected by min="0".
-    const np = seedProject(`${siteOrigin}/calc`);
-    const num = seedTestCase(np, 'Verify form validation for number fields with negative values', 'APPROVED', { module: 'NumberField', testData: 'Input: -50' });
-    const missing = seedTestCase(np, 'Verify Water tracker logs intake correctly', 'APPROVED', { module: 'WaterTracker' });
+    const np = await seedProject(`${siteOrigin}/calc`);
+    const num = await seedTestCase(np, 'Verify form validation for number fields with negative values', 'APPROVED', { module: 'NumberField', testData: 'Input: -50' });
+    const missing = await seedTestCase(np, 'Verify Water tracker logs intake correctly', 'APPROVED', { module: 'WaterTracker' });
     const ndone = await waitForRun((await api(baseUrl, 'POST', `/projects/${np}/test-runs`, { json: {} })).body.data.id);
     const nby = Object.fromEntries(ndone.results.map((x) => [x.testCaseId, x]));
     assert.equal(nby[num].status, 'PASSED', JSON.stringify(nby[num].checks));
@@ -730,8 +738,8 @@ describe('generic website checks in Chromium', () => {
   });
 
   test('a broken page fails with the observed problems and a screenshot', async () => {
-    const pid = seedProject(`${siteOrigin}/broken`);
-    const id = seedTestCase(pid, 'Verify home page loads correctly', 'APPROVED', { expected: 'The page renders with a responsive layout.' });
+    const pid = await seedProject(`${siteOrigin}/broken`);
+    const id = await seedTestCase(pid, 'Verify home page loads correctly', 'APPROVED', { expected: 'The page renders with a responsive layout.' });
     const start = await api(baseUrl, 'POST', `/projects/${pid}/test-runs`, { json: {} });
     const done = await waitForRun(start.body.data.id);
     const r = done.results.find((x) => x.testCaseId === id);
@@ -748,19 +756,19 @@ describe('generic website checks in Chromium', () => {
 
 describe('dashboard statistics (GET /api/dashboard)', () => {
   test('numbers match SQL over the stored records; projects are filtered without leaking', async () => {
-    const seeded = seedProject(`${siteOrigin}/`);
-    seedTestCase(seeded, 'Verify landing page loads correctly');
+    const seeded = await seedProject(`${siteOrigin}/`);
+    await seedTestCase(seeded, 'Verify landing page loads correctly');
     await waitForRun((await api(baseUrl, 'POST', `/projects/${seeded}/test-runs`, { json: {} })).body.data.id);
     const db = getDb();
     const all = (await api(baseUrl, 'GET', '/dashboard')).body.data;
-    const count = (sql, ...a) => db.prepare(sql).get(...a).n;
-    assert.equal(all.projects.total, count('SELECT COUNT(*) AS n FROM projects'));
-    assert.equal(all.review.total, count('SELECT COUNT(*) AS n FROM test_cases'));
-    assert.equal(all.review.APPROVED, count("SELECT COUNT(*) AS n FROM test_cases WHERE review_status = 'APPROVED'"));
-    assert.equal(all.review.PENDING, count("SELECT COUNT(*) AS n FROM test_cases WHERE review_status = 'PENDING'"));
-    assert.equal(all.runs.total, count('SELECT COUNT(*) AS n FROM test_runs'));
+    const count = async (sql, ...a) => Number((await db.prepare(sql).get(...a)).n);
+    assert.equal(all.projects.total, await count('SELECT COUNT(*) AS n FROM projects'));
+    assert.equal(all.review.total, await count('SELECT COUNT(*) AS n FROM test_cases'));
+    assert.equal(all.review.APPROVED, await count("SELECT COUNT(*) AS n FROM test_cases WHERE review_status = 'APPROVED'"));
+    assert.equal(all.review.PENDING, await count("SELECT COUNT(*) AS n FROM test_cases WHERE review_status = 'PENDING'"));
+    assert.equal(all.runs.total, await count('SELECT COUNT(*) AS n FROM test_runs'));
     for (const s of ['PASSED', 'FAILED', 'BLOCKED', 'SKIPPED']) {
-      assert.equal(all.results[s], count('SELECT COUNT(*) AS n FROM test_run_results WHERE status = ?', s), s);
+      assert.equal(all.results[s], await count('SELECT COUNT(*) AS n FROM test_run_results WHERE status = ?', s), s);
     }
     assert.equal(all.results.passRateDenominator, all.results.PASSED + all.results.FAILED);
     // Per-project lists add up to the totals (no double counting).
@@ -773,11 +781,11 @@ describe('dashboard statistics (GET /api/dashboard)', () => {
     const pid = all.projects.list.find((p) => p.runs > 0).id;
     const one = (await api(baseUrl, 'GET', `/dashboard?projectId=${pid}`)).body.data;
     assert.equal(one.projects.total, 1);
-    assert.equal(one.review.total, count('SELECT COUNT(*) AS n FROM test_cases WHERE project_id = ?', pid));
-    assert.equal(one.runs.total, count('SELECT COUNT(*) AS n FROM test_runs WHERE project_id = ?', pid));
+    assert.equal(one.review.total, await count('SELECT COUNT(*) AS n FROM test_cases WHERE project_id = ?', pid));
+    assert.equal(one.runs.total, await count('SELECT COUNT(*) AS n FROM test_runs WHERE project_id = ?', pid));
     assert.ok(one.history.every((r) => r.projectId === pid));
     assert.ok(one.activity.every((e) => e.projectId === pid));
-    assert.equal(one.results.PASSED, count("SELECT COUNT(*) AS n FROM test_run_results x JOIN test_runs r ON r.id = x.run_id WHERE r.project_id = ? AND x.status = 'PASSED'", pid));
+    assert.equal(one.results.PASSED, await count("SELECT COUNT(*) AS n FROM test_run_results x JOIN test_runs r ON r.id = x.run_id WHERE r.project_id = ? AND x.status = 'PASSED'", pid));
     assert.ok(one.activity.some((e) => e.type === 'run-completed'));
 
     // Report downloads are logged as real activity.
@@ -791,9 +799,9 @@ describe('dashboard statistics (GET /api/dashboard)', () => {
   });
 
   test('not-approved recordings are reported separately in runs', async () => {
-    const pid = seedProject(`${siteOrigin}/`);
-    seedTestCase(pid, 'Verify landing page loads correctly');
-    seedTestCase(pid, 'Verify BMI calculation result', 'PENDING');
+    const pid = await seedProject(`${siteOrigin}/`);
+    await seedTestCase(pid, 'Verify landing page loads correctly');
+    await seedTestCase(pid, 'Verify BMI calculation result', 'PENDING');
     const done = await waitForRun((await api(baseUrl, 'POST', `/projects/${pid}/test-runs`, { json: { includeNotApproved: true } })).body.data.id);
     const listed = (await api(baseUrl, 'GET', `/test-runs?projectId=${pid}`)).body.data[0];
     assert.equal(listed.id, done.id);
@@ -850,7 +858,7 @@ describe('SauceDemo compatibility rules (offline)', () => {
     ['Homepage Navigation', 'Responsive Layout and Navigation Menu on Mobile Widths', 'mobile-menu'],
   ];
 
-  test('each demo test case maps to the right scenario or is blocked with a reason', () => {
+  test('each demo test case maps to the right scenario or is blocked with a reason', async () => {
     for (const [module, title, expected] of CASES) {
       const plan = planTestCase(saucedemo, { module, title });
       if (expected === 'block') {
@@ -862,14 +870,14 @@ describe('SauceDemo compatibility rules (offline)', () => {
     }
   });
 
-  test('only https://www.saucedemo.com is accepted as the SauceDemo target', () => {
+  test('only https://www.saucedemo.com is accepted as the SauceDemo target', async () => {
     assert.ok(saucedemo.matchesUrl('https://www.saucedemo.com/'));
     for (const url of ['http://www.saucedemo.com/', 'https://saucedemo.com.evil.example/', 'https://evil.example/?saucedemo.com', 'not a url']) {
       assert.equal(saucedemo.matchesUrl(url), false, url);
     }
   });
 
-  test('quoted phrases and outcome rules', () => {
+  test('quoted phrases and outcome rules', async () => {
     assert.deepEqual(quotedPhrases("Shows 'Your cart is empty' and the user's name with a \"Continue shopping\" link."), ['Your cart is empty', 'Continue shopping']);
     assert.equal(summarizeOutcome([]).status, 'FAILED', 'no checks never passes');
     assert.equal(summarizeOutcome([{ status: 'passed' }, { status: 'unverifiable', label: 'x', actual: 'y' }]).status, 'BLOCKED');

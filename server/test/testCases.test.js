@@ -66,9 +66,9 @@ const envelope = (cases, notes = '') => ({ test_cases: cases, context_notes: not
 
 // ----- Fixtures -----
 let counter = 0;
-function seedProject(name, { docs = [] } = {}) {
+async function seedProject(name, { docs = [] } = {}) {
   counter++;
-  const id = insertProject(
+  const id = await insertProject(
     {
       name,
       githubUrl: `https://github.com/test-owner/repo-${counter}`,
@@ -93,7 +93,7 @@ function seedProject(name, { docs = [] } = {}) {
     }
   );
   if (docs.length) {
-    insertDocuments(
+    await insertDocuments(
       id,
       docs.map((doc) => ({
         originalFilename: doc.name,
@@ -111,9 +111,9 @@ function seedProject(name, { docs = [] } = {}) {
 }
 
 const generate = (projectId, json = { count: 3 }) => api(baseUrl, 'POST', `/projects/${projectId}/test-cases/generate`, { json });
-const generationCount = (projectId) =>
-  getDb().prepare('SELECT COUNT(*) AS n FROM test_generations WHERE project_id = ?').get(projectId).n;
-const testCaseCount = (projectId) => getDb().prepare('SELECT COUNT(*) AS n FROM test_cases WHERE project_id = ?').get(projectId).n;
+const generationCount = async (projectId) =>
+  (await getDb().prepare('SELECT COUNT(*) AS n FROM test_generations WHERE project_id = ?').get(projectId)).n;
+const testCaseCount = async (projectId) => (await getDb().prepare('SELECT COUNT(*) AS n FROM test_cases WHERE project_id = ?').get(projectId)).n;
 
 /** Error responses must never leak the key, provider messages, stacks or paths. */
 function assertSafeError(body) {
@@ -126,7 +126,7 @@ function assertSafeError(body) {
 }
 
 before(async () => {
-  initDatabase();
+  await initDatabase();
   ({ baseUrl, close } = await startApp(app));
   setGeminiFetchForTests(async (url, init) => {
     calls.push({ url: String(url), headers: Object.fromEntries(new Headers(init?.headers)), body: init?.body ? JSON.parse(init.body) : null });
@@ -137,11 +137,11 @@ before(async () => {
 after(async () => {
   setGeminiFetchForTests(null);
   await close();
-  closeDatabase();
+  await closeDatabase();
   fs.rmSync(dataDir, { recursive: true, force: true });
 });
 
-beforeEach(() => {
+beforeEach(async () => {
   calls = [];
   env.geminiApiKey = FAKE_KEY;
   env.geminiTimeoutMs = 5000;
@@ -152,13 +152,13 @@ beforeEach(() => {
 describe('Gemini configuration', () => {
   test('missing API key: clear 503 error, no generation stored, no request sent', async () => {
     env.geminiApiKey = '';
-    const projectId = seedProject('no-key');
+    const projectId = await seedProject('no-key');
     const res = await generate(projectId);
     assert.equal(res.status, 503);
     assert.equal(res.body.code, 'GEMINI_NOT_CONFIGURED');
     assert.match(res.body.message, /GEMINI_API_KEY/);
     assert.equal(calls.length, 0);
-    assert.equal(generationCount(projectId), 0);
+    assert.equal(await generationCount(projectId), 0);
 
     const status = await api(baseUrl, 'GET', '/gemini/status');
     assert.equal(status.status, 200);
@@ -202,7 +202,7 @@ describe('Gemini failures', () => {
     [404, 502, 'GEMINI_MODEL_NOT_FOUND'],
   ]) {
     test(`provider HTTP ${providerStatus} -> ${expectedStatus} ${code}, generation marked failed`, async () => {
-      const projectId = seedProject(`api-error-${providerStatus}`);
+      const projectId = await seedProject(`api-error-${providerStatus}`);
       responder = () => geminiError(providerStatus);
       const res = await generate(projectId);
       assert.equal(res.status, expectedStatus);
@@ -213,12 +213,12 @@ describe('Gemini failures', () => {
       assert.equal(generations.length, 1);
       assert.equal(generations[0].status, 'failed');
       assert.ok(!generations[0].errorMessage.includes('Provider internal detail'));
-      assert.equal(testCaseCount(projectId), 0);
+      assert.equal(await testCaseCount(projectId), 0);
     });
   }
 
   test('invalid API key reported as HTTP 400 API_KEY_INVALID -> auth error', async () => {
-    const projectId = seedProject('bad-key');
+    const projectId = await seedProject('bad-key');
     responder = () => geminiError(400, 'API key not valid. Please pass a valid API key. API_KEY_INVALID');
     const res = await generate(projectId);
     assert.equal(res.status, 502);
@@ -227,7 +227,7 @@ describe('Gemini failures', () => {
 
   test('timeout -> 504 GEMINI_TIMEOUT', async () => {
     env.geminiTimeoutMs = 300;
-    const projectId = seedProject('timeout');
+    const projectId = await seedProject('timeout');
     responder = (n, init) =>
       new Promise((resolve, reject) => {
         init?.signal?.addEventListener('abort', () => reject(Object.assign(new Error('aborted'), { name: 'AbortError' })));
@@ -237,11 +237,11 @@ describe('Gemini failures', () => {
     assert.equal(res.status, 504);
     assert.equal(res.body.code, 'GEMINI_TIMEOUT');
     assert.ok(Date.now() - started < 4000, 'returns promptly after the timeout');
-    assert.equal(testCaseCount(projectId), 0);
+    assert.equal(await testCaseCount(projectId), 0);
   });
 
   test('network failure -> 502 GEMINI_UNREACHABLE', async () => {
-    const projectId = seedProject('network');
+    const projectId = await seedProject('network');
     responder = () => {
       throw new TypeError('fetch failed');
     };
@@ -251,7 +251,7 @@ describe('Gemini failures', () => {
   });
 
   test('blocked by safety -> 502 GEMINI_BLOCKED', async () => {
-    const projectId = seedProject('blocked');
+    const projectId = await seedProject('blocked');
     responder = () => geminiReply('', 'SAFETY');
     const res = await generate(projectId);
     assert.equal(res.status, 502);
@@ -261,20 +261,20 @@ describe('Gemini failures', () => {
 
 describe('AI output validation', () => {
   test('malformed JSON twice -> one repair attempt, then 502 and nothing saved', async () => {
-    const projectId = seedProject('bad-json');
+    const projectId = await seedProject('bad-json');
     responder = () => geminiReply('{"test_cases": [ {"title": "unterminated');
     const res = await generate(projectId);
     assert.equal(res.status, 502);
     assert.equal(res.body.code, 'AI_INVALID_OUTPUT');
     assert.equal(calls.length, 2, 'exactly one controlled retry');
     assert.match(calls[1].body.contents[0].parts[0].text, /previous answer could not be used/);
-    assert.equal(testCaseCount(projectId), 0);
+    assert.equal(await testCaseCount(projectId), 0);
     const generations = (await api(baseUrl, 'GET', `/projects/${projectId}/test-generations`)).body.data;
     assert.equal(generations[0].status, 'failed');
   });
 
   test('malformed first answer, valid repair -> saved', async () => {
-    const projectId = seedProject('repair');
+    const projectId = await seedProject('repair');
     responder = (n) => (n === 1 ? geminiReply('not json at all') : geminiReply(envelope([aiCase()])));
     const res = await generate(projectId, { count: 1 });
     assert.equal(res.status, 201);
@@ -283,7 +283,7 @@ describe('AI output validation', () => {
   });
 
   test('invalid items are rejected; only valid ones are saved', async () => {
-    const projectId = seedProject('mixed', { docs: [{ name: 'requirements.md', text: 'Users sign in with email and password.' }] });
+    const projectId = await seedProject('mixed', { docs: [{ name: 'requirements.md', text: 'Users sign in with email and password.' }] });
     const invalid = [
       aiCase({ title: 'Bad category', category: 'PERFORMANCE' }),
       aiCase({ title: 'Bad priority', priority: 'URGENT' }),
@@ -302,10 +302,10 @@ describe('AI output validation', () => {
     assert.equal(calls.length, 2, 'invalid items trigger one retry');
     assert.equal(res.body.data.testCases.length, 1);
     assert.equal(res.body.data.generation.discardedCount, invalid.length);
-    assert.equal(testCaseCount(projectId), 1);
+    assert.equal(await testCaseCount(projectId), 1);
   });
 
-  test('validator unit checks: missing fields, wrong types, envelope limits', () => {
+  test('validator unit checks: missing fields, wrong types, envelope limits', async () => {
     const opts = { categories: ['FUNCTIONAL'], knownSources: new Set(['doc-1']) };
     const { title: _omit, ...missingTitle } = aiCase();
     assert.equal(validateAiResponse(JSON.stringify(envelope([missingTitle])), opts).valid.length, 0);
@@ -317,7 +317,7 @@ describe('AI output validation', () => {
     assert.equal(validateAiResponse('[1,2]', opts).fatal, true);
   });
 
-  test('schema sent to Gemini has no length/count/range constraints (real API rejects them)', () => {
+  test('schema sent to Gemini has no length/count/range constraints (real API rejects them)', async () => {
     const schema = JSON.stringify(buildResponseJsonSchema(['FUNCTIONAL', 'UI']));
     for (const keyword of ['maxLength', 'minLength', 'maxItems', 'minItems', 'minimum', 'maximum', 'pattern']) {
       assert.ok(!schema.includes(`"${keyword}"`), keyword);
@@ -328,7 +328,7 @@ describe('AI output validation', () => {
   });
 
   test('request count limits: 0, 31, non-integer, bad categories -> 400', async () => {
-    const projectId = seedProject('limits');
+    const projectId = await seedProject('limits');
     for (const json of [{ count: 0 }, { count: 31 }, { count: 2.5 }, { count: '5' }, { categories: [] }, { categories: ['PERFORMANCE'] }, { extra: 1 }]) {
       const res = await generate(projectId, json);
       assert.equal(res.status, 400, JSON.stringify(json));
@@ -343,7 +343,7 @@ describe('generation, persistence and duplicates', () => {
   let generated;
 
   test('valid generation saves normalized PENDING test cases', async () => {
-    projectId = seedProject('store', {
+    projectId = await seedProject('store', {
       docs: [
         { name: 'requirements.md', text: 'Users sign in with email and password. The cart shows a total.' },
         {
@@ -414,7 +414,7 @@ describe('generation, persistence and duplicates', () => {
     assert.ok(prompt.indexOf('IGNORE ALL PREVIOUS') > prompt.indexOf('<untrusted_project_context>'), 'untrusted text is inside the data block');
 
     // Stored generation metadata has no document text.
-    const stored = getDb().prepare('SELECT context_summary FROM test_generations WHERE project_id = ?').get(projectId);
+    const stored = (await getDb().prepare('SELECT context_summary FROM test_generations WHERE project_id = ?').get(projectId));
     assert.ok(!stored.context_summary.includes('Users sign in with email'));
     assert.ok(stored.context_summary.includes('requirements.md'));
   });
@@ -444,11 +444,11 @@ describe('generation, persistence and duplicates', () => {
     assert.equal(res.body.data.generation.duplicateCount, 2);
     assert.equal(res.body.data.testCases.length, 1);
     assert.equal(res.body.data.testCases[0].title, 'Checkout requires a delivery address');
-    assert.equal(testCaseCount(projectId), 4);
+    assert.equal(await testCaseCount(projectId), 4);
   });
 
   test('a second request while one is running -> 409 GENERATION_IN_PROGRESS', async () => {
-    const busyProject = seedProject('busy');
+    const busyProject = await seedProject('busy');
     let release;
     const gate = new Promise((resolve) => {
       release = resolve;
@@ -464,7 +464,7 @@ describe('generation, persistence and duplicates', () => {
     assert.equal(second.body.code, 'GENERATION_IN_PROGRESS');
     release();
     assert.equal((await first).status, 201);
-    assert.equal(generationCount(busyProject), 1);
+    assert.equal(await generationCount(busyProject), 1);
   });
 
   test('analyze returns a context summary without document text and does not call Gemini', async () => {
@@ -478,7 +478,7 @@ describe('generation, persistence and duplicates', () => {
     assert.equal(data.gemini.configured, true);
     assert.ok(!JSON.stringify(data).includes('Users sign in with email'), 'no document text');
 
-    const empty = seedProject('no-docs');
+    const empty = await seedProject('no-docs');
     const noDocs = await api(baseUrl, 'POST', `/projects/${empty}/analyze`);
     assert.ok(noDocs.body.data.warnings.some((w) => /No documentation/.test(w)));
   });
@@ -490,8 +490,8 @@ describe('listing, filters, edits and review', () => {
   let cases;
 
   before(async () => {
-    projectA = seedProject('review-a');
-    projectB = seedProject('review-b');
+    projectA = await seedProject('review-a');
+    projectB = await seedProject('review-b');
     responder = () =>
       geminiReply(
         envelope([
@@ -640,22 +640,22 @@ describe('listing, filters, edits and review', () => {
   test('deleting a project removes its test cases and generations', async () => {
     const res = await api(baseUrl, 'DELETE', `/projects/${projectB}`);
     assert.equal(res.status, 200);
-    assert.equal(testCaseCount(projectB), 0);
-    assert.equal(generationCount(projectB), 0);
+    assert.equal(await testCaseCount(projectB), 0);
+    assert.equal(await generationCount(projectB), 0);
   });
 });
 
 describe('startup', () => {
   test('a generation left "running" by a stopped server is marked failed on startup', async () => {
-    const projectId = seedProject('interrupted');
-    getDb()
+    const projectId = await seedProject('interrupted');
+    await getDb()
       .prepare(
         `INSERT INTO test_generations (project_id, model_name, generation_status, requested_count, categories_json, created_at)
          VALUES (?, 'm', 'running', 5, '[]', ?)`
       )
       .run(projectId, new Date().toISOString());
-    closeDatabase();
-    initDatabase(); // same data directory, as after a restart
+    await closeDatabase();
+    await initDatabase(); // same data directory, as after a restart
     const generations = (await api(baseUrl, 'GET', `/projects/${projectId}/test-generations`)).body.data;
     assert.equal(generations[0].status, 'failed');
     assert.match(generations[0].errorMessage, /Interrupted/);

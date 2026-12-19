@@ -1,0 +1,26 @@
+# Render Blueprint for the TestPilot AI backend (free plan).
+# Secrets are marked sync: false: enter them in the Render dashboard, never here.
+services:
+  - type: web
+    name: testpilot-ai-api
+    runtime: docker
+    plan: free
+    region: singapore
+    branch: main
+    dockerfilePath: ./server/Dockerfile
+    dockerContext: ./server
+    healthCheckPath: /api/health
+    autoDeploy: false
+    envVars:
+      - key: DATABASE_URL        # Neon *pooled* connection string
+        sync: false
+      - key: CLIENT_URL          # e.g. https://<your-app>.vercel.app (comma-separate several)
+        sync: false
+      - key: GEMINI_API_KEY
+        sync: false
+      - key: GITHUB_TOKEN
+        sync: false
+      - key: GEMINI_MODEL
+        value: gemini-3.5-flash-lite
+      - key: DATABASE_POOL_SIZE
+        value: "5"

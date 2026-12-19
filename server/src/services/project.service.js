@@ -3,6 +3,7 @@ import ApiError from '../utils/ApiError.js';
 import { parseGitHubRepoUrl } from '../utils/githubUrl.js';
 import { assertSafeApplicationUrl } from '../utils/networkSafety.js';
 import * as projects from '../db/projectRepository.js';
+import { isUniqueViolation } from '../db/database.js';
 import { analyzeRepository } from './repositoryAnalysis.service.js';
 import { getRepository } from './github.service.js';
 import { deleteProjectFiles } from './document.service.js';
@@ -40,19 +41,19 @@ export async function createProject(input) {
   }
 
   // 2. Cheap duplicate check before calling GitHub.
-  const existing = projects.findProjectByRepository(repoRef.owner, repoRef.repo);
+  const existing = await projects.findProjectByRepository(repoRef.owner, repoRef.repo);
   if (existing) throw duplicateError(existing);
 
   // 3. Verify on GitHub and collect structure (throws for missing/private repos).
   const { metadata, analysis } = await analyzeRepository(repoRef.owner, repoRef.repo);
 
   // GitHub follows renames, so check again with the canonical names.
-  const canonicalExisting = projects.findProjectByRepository(metadata.owner, metadata.name);
+  const canonicalExisting = await projects.findProjectByRepository(metadata.owner, metadata.name);
   if (canonicalExisting) throw duplicateError(canonicalExisting);
 
   let id;
   try {
-    id = projects.insertProject(
+    id = await projects.insertProject(
       {
         name: input.name,
         githubUrl: `https://github.com/${metadata.owner}/${metadata.name}`,
@@ -68,8 +69,8 @@ export async function createProject(input) {
     );
   } catch (err) {
     // A concurrent request may have inserted the same repository.
-    if (err.code === 'SQLITE_CONSTRAINT_UNIQUE') {
-      throw duplicateError(projects.findProjectByRepository(metadata.owner, metadata.name) || { id: null, name: 'another project' });
+    if (isUniqueViolation(err)) {
+      throw duplicateError((await projects.findProjectByRepository(metadata.owner, metadata.name)) || { id: null, name: 'another project' });
     }
     throw err;
   }
@@ -81,15 +82,15 @@ export function listProjects() {
   return projects.findAllProjects();
 }
 
-export function getProject(id) {
-  const project = projects.findProjectById(id);
+export async function getProject(id) {
+  const project = await projects.findProjectById(id);
   if (!project) throw new ApiError(404, 'Project not found.', { code: 'PROJECT_NOT_FOUND' });
   return project;
 }
 
-/** Deletes the project, its database rows (cascade) and its uploaded files. */
+/** Deletes the project, its database rows (cascade) and, locally, its uploaded files and screenshots. */
 export async function deleteProject(id) {
-  if (!projects.deleteProjectById(id)) throw new ApiError(404, 'Project not found.', { code: 'PROJECT_NOT_FOUND' });
+  if (!(await projects.deleteProjectById(id))) throw new ApiError(404, 'Project not found.', { code: 'PROJECT_NOT_FOUND' });
   await deleteProjectFiles(id);
   await deleteProjectScreenshots(id);
   return { id };
@@ -103,7 +104,7 @@ export async function verifyRepository(githubUrl) {
     throw new ApiError(400, message, { code: 'INVALID_GITHUB_URL', errors: [{ field: 'githubUrl', message }] });
   }
   const metadata = await getRepository(repoRef.owner, repoRef.repo);
-  const existing = projects.findProjectByRepository(metadata.owner, metadata.name);
+  const existing = await projects.findProjectByRepository(metadata.owner, metadata.name);
   return {
     owner: metadata.owner,
     name: metadata.name,

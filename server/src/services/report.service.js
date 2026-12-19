@@ -1,9 +1,5 @@
 // Downloadable test execution reports (PDF, XLSX, CSV) built from a stored run.
-// Reports only restate what the run recorded in SQLite; nothing is re-run or re-scored.
-import fs from 'node:fs';
-import path from 'node:path';
-
-import env from '../config/env.js';
+// Reports only restate what the run recorded in the database; nothing is re-run or re-scored.
 import ApiError from '../utils/ApiError.js';
 import { findProjectById } from '../db/projectRepository.js';
 import * as testCaseRepository from '../db/testCaseRepository.js';
@@ -19,17 +15,8 @@ export const REPORT_FORMATS = {
 
 const STATUS_LABEL = { PASSED: 'Passed', FAILED: 'Failed', BLOCKED: 'Blocked', SKIPPED: 'Skipped', QUEUED: 'Queued', RUNNING: 'Running' };
 const REVIEW_LABEL = { PENDING: 'Pending', APPROVED: 'Approved', REJECTED: 'Rejected' };
-const SCREENSHOT_FILE = /^project-\d+\/run-\d+\/result-\d+\.png$/;
 
 const percent = (part, whole) => (whole ? Math.round((part / whole) * 1000) / 10 : 0);
-
-/** Absolute path of a result's screenshot, only if it is a valid file inside the screenshots folder. */
-function screenshotFile(relative) {
-  if (!relative || !SCREENSHOT_FILE.test(relative)) return null;
-  const root = path.resolve(env.screenshotsDir);
-  const file = path.resolve(root, relative);
-  return file.startsWith(root + path.sep) && fs.existsSync(file) ? file : null;
-}
 
 function conclusionFor(summary, run, targetUrl) {
   const parts = [];
@@ -64,20 +51,23 @@ function conclusionFor(summary, run, targetUrl) {
 }
 
 /** Everything a report shows, from the stored run. */
-export function buildReportData(runId) {
-  const run = runs.findRun(runId);
+export async function buildReportData(runId) {
+  const run = await runs.findRun(runId);
   if (!run) throw new ApiError(404, 'Test run not found.', { code: 'RUN_NOT_FOUND' });
-  const project = findProjectById(run.projectId);
-  const results = runs.findResults(runId, { withLogs: true }).map((r) => {
-    const testCase = testCaseRepository.findTestCase(r.testCaseId);
-    const { screenshotFile: relative, ...rest } = r;
-    return {
+  const project = await findProjectById(run.projectId);
+  const results = [];
+  for (const r of await runs.findResults(runId, { withLogs: true })) {
+    const testCase = await testCaseRepository.findTestCase(r.testCaseId);
+    const { screenshotFile, ...rest } = r;
+    // Failure screenshots are embedded in the PDF from the database (null when none was stored).
+    const screenshot = screenshotFile && r.status === 'FAILED' ? await runs.findScreenshot(r.id) : null;
+    results.push({
       ...rest,
       statusLabel: STATUS_LABEL[r.status] || r.status,
       reviewStatus: testCase ? REVIEW_LABEL[testCase.reviewStatus] || testCase.reviewStatus : 'Deleted',
-      screenshotAbs: screenshotFile(relative),
-    };
-  });
+      screenshotImage: screenshot?.data ?? null,
+    });
+  }
   const count = (status) => results.filter((r) => r.status === status).length;
   const summary = {
     total: results.length,
@@ -218,7 +208,7 @@ export function toXlsx(data) {
 export async function buildReport(runId, format) {
   const spec = REPORT_FORMATS[format];
   if (!spec) throw new ApiError(400, 'Unsupported report format.', { code: 'INVALID_FORMAT' });
-  const data = buildReportData(runId);
+  const data = await buildReportData(runId);
   let buffer;
   if (format === 'csv') buffer = toCsv(data);
   else if (format === 'xlsx') buffer = toXlsx(data);

@@ -9,20 +9,20 @@ import { useTempDataDir, startApp, api, filesForm, makePdf, PUBLIC_REPO_URL } fr
 
 const dataDir = useTempDataDir('api');
 const { default: app } = await import('../src/app.js');
-const { initDatabase, closeDatabase, getDb } = await import('../src/db/database.js');
+const { initDatabase, closeDatabase, getDb, storesFilesOnDisk } = await import('../src/db/database.js');
 const { insertProject } = await import('../src/db/projectRepository.js');
 
 let baseUrl;
 let close;
 
 before(async () => {
-  initDatabase();
+  await initDatabase();
   ({ baseUrl, close } = await startApp(app));
 });
 
 after(async () => {
   await close();
-  closeDatabase();
+  await closeDatabase();
   fs.rmSync(dataDir, { recursive: true, force: true });
 });
 
@@ -54,7 +54,11 @@ describe('health and basics', () => {
   test('GET /api/health still works', async () => {
     const res = await api(baseUrl, 'GET', '/health');
     assert.equal(res.status, 200);
-    assert.deepEqual(res.body, { success: true, message: 'TestPilot AI backend is running' });
+    assert.equal(res.body.success, true);
+    assert.equal(res.body.message, 'TestPilot AI backend is running');
+    assert.equal(res.body.data.database, 'ok');
+    assert.equal(res.body.data.schemaVersion, storesFilesOnDisk() ? 5 : 6);
+    assert.ok(!/postgres(ql)?:|testpilot[.]db/.test(JSON.stringify(res.body)), 'no connection details');
   });
 
   test('GET /api/projects returns an empty list on a new database', async () => {
@@ -220,9 +224,15 @@ describe('GitHub integration [network]', () => {
 describe('documentation upload', () => {
   let projectId;
   const folder = () => path.join(dataDir, 'uploads', `project-${projectId}`);
+  // Stored documents: original files locally (SQLite, as before); database rows with PostgreSQL,
+  // which keeps only the extracted text.
+  const storedCount = async () =>
+    storesFilesOnDisk()
+      ? fs.readdirSync(folder()).length
+      : (await getDb().prepare('SELECT COUNT(*) AS n FROM documents WHERE project_id = ?').get(projectId)).n;
 
-  before(() => {
-    projectId = seedProject('docs-project');
+  before(async () => {
+    projectId = await seedProject('docs-project');
   });
 
   test('uploads TXT, MD and PDF files and extracts their text', async () => {
@@ -243,12 +253,15 @@ describe('documentation upload', () => {
     assert.deepEqual(res.body.data.map((d) => d.mimeType).sort(), ['application/pdf', 'text/markdown', 'text/plain']);
     assertNoLeaks(res.body);
 
-    const texts = getDb().prepare('SELECT content FROM document_texts').all().map((r) => r.content).join('\n');
+    const texts = (await getDb().prepare('SELECT content FROM document_texts').all()).map((r) => r.content).join('\n');
     assert.match(texts, /TestPilot PDF requirement text/);
     assert.match(texts, /cart total updates/);
 
-    const stored = fs.readdirSync(folder());
+    const stored = storesFilesOnDisk()
+      ? fs.readdirSync(folder())
+      : (await getDb().prepare('SELECT stored_filename FROM documents WHERE project_id = ?').all(projectId)).map((r) => r.stored_filename);
     assert.equal(stored.length, 3);
+    if (!storesFilesOnDisk()) assert.equal(fs.existsSync(path.join(dataDir, 'uploads')), false, 'no files on disk with PostgreSQL');
     for (const name of stored) assert.match(name, /^[0-9a-f-]{36}\.(pdf|txt|md)$/);
 
     const project = await api(baseUrl, 'GET', `/projects/${projectId}`);
@@ -270,7 +283,7 @@ describe('documentation upload', () => {
       assert.equal(res.status, 400, file.name);
       assert.equal(res.body.errors[0].file, file.name);
     }
-    assert.equal(fs.readdirSync(folder()).length, 3, 'nothing extra stored');
+    assert.equal((await storedCount()), 3, 'nothing extra stored');
   });
 
   test('rejects the whole upload if one file is invalid', async () => {
@@ -278,7 +291,7 @@ describe('documentation upload', () => {
       form: filesForm([{ name: 'good.txt', content: 'fine' }, { name: 'bad.exe', content: 'MZ' }]),
     });
     assert.equal(res.status, 400);
-    assert.equal(fs.readdirSync(folder()).length, 3);
+    assert.equal((await storedCount()), 3);
   });
 
   test('rejects files larger than 10 MB with 413', async () => {
@@ -295,7 +308,7 @@ describe('documentation upload', () => {
     assert.equal(res.status, 201);
     assert.equal(res.body.data[0].originalFilename, 'evil.txt');
     assert.ok(!fs.existsSync(path.join(dataDir, 'evil.txt')));
-    assert.equal(fs.readdirSync(folder()).length, 4);
+    assert.equal((await storedCount()), 4);
   });
 
   test('rejects duplicate document names', async () => {
@@ -320,7 +333,7 @@ describe('documentation upload', () => {
   });
 
   test('rejects more than 5 files in one request', async () => {
-    const other = seedProject('six-files');
+    const other = await seedProject('six-files');
     const files = Array.from({ length: 6 }, (_, i) => ({ name: `f${i}.txt`, content: 'x' }));
     const res = await api(baseUrl, 'POST', `/projects/${other}/documents`, { form: filesForm(files) });
     assert.equal(res.status, 400);
@@ -337,7 +350,7 @@ describe('documentation upload', () => {
     assert.equal(res.body.data.document.storedFilename, undefined, 'internal file name not exposed');
     assert.equal(res.body.data.truncatedAtUpload, false);
 
-    const other = seedProject('text-other-project');
+    const other = await seedProject('text-other-project');
     assert.equal((await api(baseUrl, 'GET', `/projects/${other}/documents/${notes.id}/text`)).status, 404);
     assert.equal((await api(baseUrl, 'GET', `/projects/${projectId}/documents/999999/text`)).status, 404);
     assert.equal((await api(baseUrl, 'GET', `/projects/${projectId}/documents/abc/text`)).status, 400);
@@ -351,7 +364,7 @@ describe('documentation upload', () => {
     const target = list.body.data[0];
     const del = await api(baseUrl, 'DELETE', `/projects/${projectId}/documents/${target.id}`);
     assert.equal(del.status, 200);
-    assert.equal(fs.readdirSync(folder()).length, 4);
+    assert.equal((await storedCount()), 4);
     assert.equal((await api(baseUrl, 'GET', `/projects/${projectId}`)).body.data.documentationCount, 4);
 
     assert.equal((await api(baseUrl, 'DELETE', `/projects/${projectId}/documents/${target.id}`)).status, 404);
@@ -359,7 +372,7 @@ describe('documentation upload', () => {
   });
 
   test('cannot delete a document through another project', async () => {
-    const other = seedProject('other-project');
+    const other = await seedProject('other-project');
     const docs = (await api(baseUrl, 'GET', `/projects/${projectId}/documents`)).body.data;
     const res = await api(baseUrl, 'DELETE', `/projects/${other}/documents/${docs[0].id}`);
     assert.equal(res.status, 404);
@@ -371,7 +384,7 @@ describe('documentation upload', () => {
     assert.equal(res.body.message, 'Project deleted successfully');
     assert.equal((await api(baseUrl, 'GET', `/projects/${projectId}`)).status, 404);
     assert.equal(fs.existsSync(folder()), false);
-    assert.equal(getDb().prepare('SELECT COUNT(*) AS n FROM documents WHERE project_id = ?').get(projectId).n, 0);
-    assert.equal(getDb().prepare('SELECT COUNT(*) AS n FROM document_texts').get().n, 0);
+    assert.equal((await getDb().prepare('SELECT COUNT(*) AS n FROM documents WHERE project_id = ?').get(projectId)).n, 0);
+    assert.equal((await getDb().prepare('SELECT COUNT(*) AS n FROM document_texts').get()).n, 0);
   });
 });

@@ -2,22 +2,22 @@
 //  - one browser per run, a new isolated browser context per test case;
 //  - the browser may only contact the target origin (other requests are blocked);
 //  - configurable action, navigation and per-test timeouts;
-//  - a full-page screenshot is saved for every failed test;
-//  - every result records its checks, logs, timing and errors in SQLite.
-import fs from 'node:fs/promises';
-import path from 'node:path';
+//  - a full-page screenshot is saved for every failed test (in the database);
+//  - every result records its checks, logs, timing and errors in the database.
 import { chromium } from 'playwright';
 
-import env from '../config/env.js';
 import * as runs from '../db/testRunRepository.js';
 import * as testCases from '../db/testCaseRepository.js';
 import { createTestContext, quotedPhrases, summarizeOutcome } from './testContext.js';
 
-let launchBrowser = (options) => chromium.launch(options);
+// --disable-dev-shm-usage: containers (e.g. Render) often have a tiny /dev/shm, which crashes Chromium.
+const CHROMIUM_ARGS = ['--disable-dev-shm-usage'];
+const defaultLauncher = (options) => chromium.launch({ ...options, args: CHROMIUM_ARGS });
+let launchBrowser = defaultLauncher;
 
 /** Tests only: replace the browser launcher (e.g. to simulate a launch failure). Pass null to restore. */
 export function setBrowserLauncherForTests(fn) {
-  launchBrowser = fn || ((options) => chromium.launch(options));
+  launchBrowser = fn || defaultLauncher;
 }
 
 const ANSI = /\u001b\[[0-9;]*m/g;
@@ -35,7 +35,7 @@ export function conciseError(error) {
 
 const normalize = (text) => String(text || '').replace(/\s+/g, ' ').trim().toLowerCase();
 
-/** Relative screenshot path for one result: project-<id>/run-<id>/result-<id>.png */
+/** Screenshot name recorded for one result: project-<id>/run-<id>/result-<id>.png (the image is stored in the database). */
 export const screenshotFileFor = (projectId, runId, resultId) => `project-${projectId}/run-${runId}/result-${resultId}.png`;
 
 class TestTimeoutError extends Error {}
@@ -127,9 +127,8 @@ async function runOne(browser, { adapter, scenario, testCase, targetUrl, setting
 
   if (outcome.status === 'FAILED') {
     try {
-      const file = path.join(env.screenshotsDir, screenshotFile);
-      await fs.mkdir(path.dirname(file), { recursive: true });
-      await page.screenshot({ path: file, fullPage: true, timeout: 10000 });
+      const data = await page.screenshot({ fullPage: true, timeout: 10000, type: 'png' });
+      outcome.screenshot = { data, contentType: 'image/png' };
       outcome.screenshotFile = screenshotFile;
       t.step('Failure screenshot saved.');
     } catch (error) {
@@ -146,7 +145,7 @@ async function runOne(browser, { adapter, scenario, testCase, targetUrl, setting
  * recorded on the run and its results.
  */
 export async function executeRun(runId, { adapter, scenarios, settings }) {
-  const run = runs.findRun(runId);
+  const run = await runs.findRun(runId);
   let browser = null;
   try {
     browser = await launchBrowser({ headless: settings.headless });
@@ -156,22 +155,22 @@ export async function executeRun(runId, { adapter, scenarios, settings }) {
     const missing = /Executable doesn't exist|Executable does not exist|playwright install/i.test(String(error?.message));
     const message = `The browser could not start: ${detail}`;
     console.error(`[execution] run ${runId}: ${message}`);
-    runs.skipUnfinished(runId, `Not executed: ${message}${missing ? ' Install Chromium with "npx playwright install chromium" in server/.' : ''}`);
-    runs.finishRun(runId, 'failed', message);
+    await runs.skipUnfinished(runId, `Not executed: ${message}${missing ? ' Install Chromium with "npx playwright install chromium" in server/.' : ''}`);
+    await runs.finishRun(runId, 'failed', message);
     return;
   }
 
   let cancelled = false;
   try {
-    for (const queued of runs.findQueuedResults(runId)) {
-      if (runs.isCancelRequested(runId)) {
+    for (const queued of await runs.findQueuedResults(runId)) {
+      if (await runs.isCancelRequested(runId)) {
         cancelled = true;
         break;
       }
       // Re-check right before execution: only test cases that are still APPROVED run.
-      const testCase = testCases.findTestCase(queued.testCaseId);
+      const testCase = await testCases.findTestCase(queued.testCaseId);
       if (!testCase || testCase.reviewStatus !== 'APPROVED') {
-        runs.finishResult(queued.id, runId, {
+        await runs.finishResult(queued.id, runId, {
           status: 'SKIPPED',
           reason: 'Not executed: the test case is no longer approved.',
           actualResult: 'Not executed.',
@@ -180,7 +179,7 @@ export async function executeRun(runId, { adapter, scenarios, settings }) {
         continue;
       }
       const scenario = scenarios.get(queued.scenarioId);
-      runs.markResultRunning(queued.id);
+      await runs.markResultRunning(queued.id);
       let outcome;
       try {
         outcome = await runOne(browser, {
@@ -195,15 +194,15 @@ export async function executeRun(runId, { adapter, scenarios, settings }) {
         // Context creation or another infrastructure problem (not a test failure of the app).
         outcome = { status: 'FAILED', actualResult: 'Execution could not start.', errorDetails: conciseError(error), logs: [{ at: 0, level: 'error', message: conciseError(error) }] };
       }
-      runs.finishResult(queued.id, runId, outcome);
+      await runs.finishResult(queued.id, runId, outcome);
     }
-    if (cancelled) runs.skipUnfinished(runId, 'Not executed: the run was cancelled.');
-    runs.finishRun(runId, cancelled ? 'cancelled' : 'completed');
+    if (cancelled) await runs.skipUnfinished(runId, 'Not executed: the run was cancelled.');
+    await runs.finishRun(runId, cancelled ? 'cancelled' : 'completed');
   } catch (error) {
     const message = conciseError(error);
     console.error(`[execution] run ${runId} failed: ${message}`);
-    runs.skipUnfinished(runId, `Not executed: the run stopped because of an error (${message}).`);
-    runs.finishRun(runId, 'failed', message);
+    await runs.skipUnfinished(runId, `Not executed: the run stopped because of an error (${message}).`).catch(() => {});
+    await runs.finishRun(runId, 'failed', message).catch(() => {});
   } finally {
     await browser.close().catch(() => {});
   }

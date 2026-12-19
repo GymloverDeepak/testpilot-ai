@@ -1,14 +1,13 @@
 // Test execution (Phase 5): execution plans, starting/cancelling runs, results and
 // screenshots. Only APPROVED test cases are ever executed. Pending and rejected
 // test cases are never included in a run.
-import fs from 'node:fs';
-import path from 'node:path';
-
 import env from '../config/env.js';
 import ApiError from '../utils/ApiError.js';
 import { findProjectById } from '../db/projectRepository.js';
 import * as testCaseRepository from '../db/testCaseRepository.js';
 import * as runs from '../db/testRunRepository.js';
+import { isUniqueViolation } from '../db/database.js';
+import { deleteProjectScreenshotFiles } from '../db/screenshotStore.js';
 import { findAdapter, supportedTargets } from '../execution/adapters/index.js';
 import { planTestCase, planTestCases } from '../execution/planner.js';
 import { executeRun } from '../execution/runner.js';
@@ -17,9 +16,10 @@ import { assertSafeApplicationUrl } from '../utils/networkSafety.js';
 // One run at a time on this server (enforced through the database status): a run drives a real browser against an external
 // site, so parallel runs would compete for resources and interfere with each other.
 let activeRun = null; // { runId, promise }: the run executing in this process (used by tests to wait)
+let starting = false; // a start request is between its checks and creating the run
 
-function requireProject(projectId) {
-  const project = findProjectById(projectId);
+async function requireProject(projectId) {
+  const project = await findProjectById(projectId);
   if (!project) throw new ApiError(404, 'Project not found.', { code: 'PROJECT_NOT_FOUND' });
   return project;
 }
@@ -38,7 +38,7 @@ function requireAdapter(project) {
 const settingsSnapshot = () => ({ ...env.execution });
 
 /** Public execution settings (no secrets). */
-export function getExecutionStatus() {
+export async function getExecutionStatus() {
   return {
     browser: 'chromium',
     headless: env.execution.headless,
@@ -46,7 +46,7 @@ export function getExecutionStatus() {
     navigationTimeoutMs: env.execution.navigationTimeoutMs,
     testTimeoutMs: env.execution.testTimeoutMs,
     supportedTargets: supportedTargets(),
-    runInProgress: runs.hasRunningRun(),
+    runInProgress: await runs.hasRunningRun(),
   };
 }
 
@@ -62,11 +62,11 @@ const describePlan = ({ testCase, plan }) => ({
 });
 
 /** What would happen if the project's approved test cases were run now. Runs nothing. */
-export function getExecutionPlan(projectId) {
-  const project = requireProject(projectId);
-  const counts = testCaseRepository.countTestCasesByStatus(projectId);
+export async function getExecutionPlan(projectId) {
+  const project = await requireProject(projectId);
+  const counts = await testCaseRepository.countTestCasesByStatus(projectId);
   const adapter = findAdapter(project.applicationUrl);
-  const approved = testCaseRepository.findTestCases({ projectId, status: 'APPROVED' });
+  const approved = await testCaseRepository.findTestCases({ projectId, status: 'APPROVED' });
   const items = adapter ? planTestCases(adapter, approved).map(describePlan) : [];
   return {
     project: { id: project.id, name: project.name, applicationUrl: project.applicationUrl },
@@ -81,7 +81,7 @@ export function getExecutionPlan(projectId) {
       blocked: items.filter((i) => i.action === 'block').length,
     },
     items,
-    runInProgress: runs.hasRunningRun(),
+    runInProgress: await runs.hasRunningRun(),
   };
 }
 
@@ -92,10 +92,9 @@ const STATUS_WORD = { PENDING: 'pending review', REJECTED: 'rejected', APPROVED:
  * run without being executed: BLOCKED with the planner's reason when the target does not
  * support them, otherwise SKIPPED because they are not approved. Never queued for the browser.
  */
-function planNotApproved(adapter, projectId, selected) {
+async function planNotApproved(adapter, projectId, selected) {
   const taken = new Set(selected.map((tc) => tc.id));
-  return testCaseRepository
-    .findTestCases({ projectId })
+  return (await testCaseRepository.findTestCases({ projectId }))
     .filter((tc) => !taken.has(tc.id) && tc.reviewStatus !== 'APPROVED')
     .map((testCase) => {
       const plan = planTestCase(adapter, testCase);
@@ -111,10 +110,10 @@ function planNotApproved(adapter, projectId, selected) {
  * automated against the project's target. Helps reviewers decide what to approve.
  * Changes nothing and runs nothing.
  */
-export function getCompatibility(projectId) {
-  const project = requireProject(projectId);
+export async function getCompatibility(projectId) {
+  const project = await requireProject(projectId);
   const adapter = findAdapter(project.applicationUrl);
-  const all = testCaseRepository.findTestCases({ projectId }).sort((a, b) => a.id - b.id);
+  const all = (await testCaseRepository.findTestCases({ projectId })).sort((a, b) => a.id - b.id);
   const items = adapter
     ? planTestCases(adapter, all).map((p) => ({ ...describePlan(p), reviewStatus: p.testCase.reviewStatus }))
     : [];
@@ -132,11 +131,10 @@ export function getCompatibility(projectId) {
  * continues in the background and its progress is read with getRun().
  */
 export async function startRun(projectId, { testCaseIds, includeNotApproved = false } = {}) {
-  const project = requireProject(projectId);
+  const project = await requireProject(projectId);
   const adapter = requireAdapter(project);
   // Generic targets can be any site: re-check right before the browser starts that the URL
-  // is still public (including DNS), as at project creation. Done before the run lock below,
-  // so the check-and-create that follows stays synchronous.
+  // is still public (including DNS), as at project creation. Done before the run lock below.
   if (adapter.publicWebTarget) {
     try {
       await assertSafeApplicationUrl(project.applicationUrl);
@@ -145,14 +143,27 @@ export async function startRun(projectId, { testCaseIds, includeNotApproved = fa
     }
   }
 
-  if (runs.hasRunningRun()) {
-    throw new ApiError(409, 'A test run is already in progress. Wait for it to finish or cancel it.', { code: 'RUN_IN_PROGRESS' });
+  const runInProgress = () =>
+    new ApiError(409, 'A test run is already in progress. Wait for it to finish or cancel it.', { code: 'RUN_IN_PROGRESS' });
+  // One run at a time: an in-process flag covers concurrent requests to this server, and a
+  // unique index (idx_test_runs_single_running) guarantees it in the database.
+  if (starting) throw runInProgress();
+  starting = true;
+  try {
+    return await createAndStartRun(project, adapter, { testCaseIds, includeNotApproved, runInProgress });
+  } finally {
+    starting = false;
   }
+}
+
+async function createAndStartRun(project, adapter, { testCaseIds, includeNotApproved, runInProgress }) {
+  const projectId = project.id;
+  if (await runs.hasRunningRun()) throw runInProgress();
 
   let selected;
   if (testCaseIds?.length) {
     const wanted = [...new Set(testCaseIds)];
-    const found = wanted.map((id) => testCaseRepository.findTestCase(id));
+    const found = await Promise.all(wanted.map((id) => testCaseRepository.findTestCase(id)));
     const problems = [];
     found.forEach((tc, i) => {
       if (!tc || tc.projectId !== project.id) problems.push({ field: 'testCaseIds', testCaseId: wanted[i], message: 'Test case not found in this project.' });
@@ -165,7 +176,7 @@ export async function startRun(projectId, { testCaseIds, includeNotApproved = fa
     }
     selected = found;
   } else {
-    selected = testCaseRepository.findTestCases({ projectId, status: 'APPROVED' }).sort((a, b) => a.id - b.id);
+    selected = (await testCaseRepository.findTestCases({ projectId, status: 'APPROVED' })).sort((a, b) => a.id - b.id);
   }
   if (!selected.length) {
     throw new ApiError(400, 'This project has no approved test cases. Review and approve test cases before running them.', {
@@ -174,16 +185,22 @@ export async function startRun(projectId, { testCaseIds, includeNotApproved = fa
   }
 
   let items = planTestCases(adapter, selected);
-  if (includeNotApproved) items = [...items, ...planNotApproved(adapter, projectId, selected)].sort((a, b) => a.testCase.id - b.testCase.id);
+  if (includeNotApproved) items = [...items, ...(await planNotApproved(adapter, projectId, selected))].sort((a, b) => a.testCase.id - b.testCase.id);
   const settings = settingsSnapshot();
-  const runId = runs.createRun({
-    projectId: project.id,
-    browser: adapter.browser,
-    targetUrl: project.applicationUrl,
-    adapterId: adapter.id,
-    settings,
-    items,
-  });
+  let runId;
+  try {
+    runId = await runs.createRun({
+      projectId: project.id,
+      browser: adapter.browser,
+      targetUrl: project.applicationUrl,
+      adapterId: adapter.id,
+      settings,
+      items,
+    });
+  } catch (err) {
+    if (isUniqueViolation(err)) throw runInProgress();
+    throw err;
+  }
   const scenarios = new Map(adapter.scenarios.map((s) => [s.id, s]));
 
   const promise = executeRun(runId, { adapter, scenarios, settings })
@@ -195,64 +212,58 @@ export async function startRun(projectId, { testCaseIds, includeNotApproved = fa
   return runs.findRun(runId);
 }
 
-function requireRun(runId) {
-  const run = runs.findRun(runId);
+async function requireRun(runId) {
+  const run = await runs.findRun(runId);
   if (!run) throw new ApiError(404, 'Test run not found.', { code: 'RUN_NOT_FOUND' });
   return run;
 }
 
-export function getRun(runId) {
-  const run = requireRun(runId);
-  return { ...run, results: runs.findResults(runId) };
+export async function getRun(runId) {
+  const run = await requireRun(runId);
+  return { ...run, results: await runs.findResults(runId) };
 }
 
 /** Latest execution result per test case (optionally of one project). */
-export function latestResults({ projectId } = {}) {
-  if (projectId) requireProject(projectId);
+export async function latestResults({ projectId } = {}) {
+  if (projectId) await requireProject(projectId);
   return runs.findLatestResults({ projectId });
 }
 
-export const listRuns = ({ projectId } = {}) => {
-  if (projectId) requireProject(projectId);
+export const listRuns = async ({ projectId } = {}) => {
+  if (projectId) await requireProject(projectId);
   return runs.findRuns({ projectId });
 };
 
-export function cancelRun(runId) {
-  const run = requireRun(runId);
+export async function cancelRun(runId) {
+  const run = await requireRun(runId);
   if (run.status !== 'running') throw new ApiError(409, 'This run has already finished.', { code: 'RUN_FINISHED' });
-  runs.requestCancel(runId);
+  await runs.requestCancel(runId);
   return runs.findRun(runId);
 }
 
-export function getResult(resultId) {
-  const result = runs.findResult(resultId);
+export async function getResult(resultId) {
+  const result = await runs.findResult(resultId);
   if (!result) throw new ApiError(404, 'Test result not found.', { code: 'RESULT_NOT_FOUND' });
   const { screenshotFile, ...publicResult } = result;
-  const testCase = testCaseRepository.findTestCase(result.testCaseId);
+  const testCase = await testCaseRepository.findTestCase(result.testCaseId);
   return { ...publicResult, testCase };
 }
 
-const SCREENSHOT_FILE = /^project-\d+\/run-\d+\/result-\d+\.png$/;
-
-/** Absolute path of a result's screenshot. The stored name is validated so no other file can be served. */
-export function getScreenshotPath(resultId) {
-  const result = runs.findResult(resultId);
+/**
+ * A result's failure screenshot ({ contentType, data }): a validated file inside the screenshots
+ * folder locally, or the stored image in PostgreSQL. No other file can ever be served.
+ */
+export async function getScreenshot(resultId) {
+  const result = await runs.findResult(resultId);
   if (!result) throw new ApiError(404, 'Test result not found.', { code: 'RESULT_NOT_FOUND' });
-  if (!result.screenshotFile || !SCREENSHOT_FILE.test(result.screenshotFile)) {
-    throw new ApiError(404, 'This result has no screenshot.', { code: 'SCREENSHOT_NOT_FOUND' });
-  }
-  const root = path.resolve(env.screenshotsDir);
-  const file = path.resolve(root, result.screenshotFile);
-  if (!file.startsWith(root + path.sep) || !fs.existsSync(file)) {
-    throw new ApiError(404, 'The screenshot file is missing.', { code: 'SCREENSHOT_NOT_FOUND' });
-  }
-  return file;
+  if (!result.screenshotFile) throw new ApiError(404, 'This result has no screenshot.', { code: 'SCREENSHOT_NOT_FOUND' });
+  const image = await runs.findScreenshot(resultId);
+  if (!image) throw new ApiError(404, 'The screenshot file is missing.', { code: 'SCREENSHOT_NOT_FOUND' });
+  return image;
 }
 
-/** Removes a project's screenshots (called after the project row is deleted). */
-export async function deleteProjectScreenshots(projectId) {
-  await fs.promises.rm(path.join(env.screenshotsDir, `project-${projectId}`), { recursive: true, force: true });
-}
+/** Removes a project's screenshot files locally (called after the project row is deleted). */
+export const deleteProjectScreenshots = (projectId) => deleteProjectScreenshotFiles(projectId);
 
 /** Tests only: resolves when the active run (if any) has finished. */
 export const waitForActiveRun = () => activeRun?.promise ?? Promise.resolve();

@@ -76,7 +76,8 @@ test('projects and documents persist across a backend restart', async () => {
     assert.equal(project.body.data.documentationCount, 1);
     const docs = await api(second.baseUrl, 'GET', `/projects/${projectId}/documents`);
     assert.equal(docs.body.data[0].originalFilename, 'readme.md');
-    assert.ok(fs.existsSync(path.join(dataDir, 'testpilot.db')));
+    const store = process.env.DATABASE_DRIVER === 'pglite' ? 'pgdata' : 'testpilot.db';
+    assert.ok(fs.existsSync(path.join(dataDir, store)));
   } finally {
     await stopServer(second.child);
   }

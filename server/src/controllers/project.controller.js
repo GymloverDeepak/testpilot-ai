@@ -7,13 +7,13 @@ export async function createProject(req, res) {
   res.status(201).json({ success: true, message: 'Project created successfully', data: project });
 }
 
-export function listProjects(req, res) {
-  const projects = projectService.listProjects();
+export async function listProjects(req, res) {
+  const projects = await projectService.listProjects();
   res.json({ success: true, message: 'Projects retrieved successfully', data: projects });
 }
 
-export function getProject(req, res) {
-  const project = projectService.getProject(req.validated.params.id);
+export async function getProject(req, res) {
+  const project = await projectService.getProject(req.validated.params.id);
   res.json({ success: true, message: 'Project retrieved successfully', data: project });
 }
 

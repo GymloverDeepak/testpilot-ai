@@ -1,6 +1,6 @@
 // Data access for projects and their repository analysis. All queries use
 // bound parameters; never build SQL from user input.
-import { getDb, now } from './database.js';
+import { getDb, now, transaction } from './database.js';
 
 const parseJson = (value, fallback) => {
   if (!value) return fallback;
@@ -63,12 +63,12 @@ const SUMMARY_SELECT = `
   FROM projects p
   LEFT JOIN repository_analyses a ON a.project_id = p.id`;
 
-export function findAllProjects() {
-  return getDb().prepare(`${SUMMARY_SELECT} ORDER BY p.created_at DESC, p.id DESC`).all().map((row) => toProject(row));
+export async function findAllProjects() {
+  return (await getDb().prepare(`${SUMMARY_SELECT} ORDER BY p.created_at DESC, p.id DESC`).all()).map((row) => toProject(row));
 }
 
-export function findProjectById(id) {
-  const row = getDb()
+export async function findProjectById(id) {
+  const row = await getDb()
     .prepare(
       `SELECT p.*, a.status AS analysis_status, a.*
        FROM projects p
@@ -81,8 +81,8 @@ export function findProjectById(id) {
 }
 
 /** Finds a project by repository, case-insensitively (GitHub names are case-insensitive). */
-export function findProjectByRepository(owner, repositoryName) {
-  const row = getDb()
+export async function findProjectByRepository(owner, repositoryName) {
+  const row = await getDb()
     .prepare('SELECT id, name FROM projects WHERE lower(owner) = lower(?) AND lower(repository_name) = lower(?)')
     .get(owner, repositoryName);
   return row || null;
@@ -91,23 +91,23 @@ export function findProjectByRepository(owner, repositoryName) {
 /**
  * Inserts a project and its repository analysis in one transaction.
  * Returns the new project id. Throws the SQLite error on constraint violations
- * (e.g. SQLITE_CONSTRAINT_UNIQUE for a duplicate repository).
+ * (SQLSTATE 23505, see isUniqueViolation, for a duplicate repository).
  */
-export function insertProject(project, analysis) {
-  const db = getDb();
+export async function insertProject(project, analysis) {
   const timestamp = now();
 
-  return db.transaction(() => {
-    const { lastInsertRowid } = db
+  return transaction(async (db) => {
+    const { lastInsertRowid } = await db
       .prepare(
         `INSERT INTO projects (name, github_url, owner, repository_name, application_url, description,
                                default_branch, repository_visibility, repository_status, created_at, updated_at)
          VALUES (@name, @githubUrl, @owner, @repositoryName, @applicationUrl, @description,
-                 @defaultBranch, @repositoryVisibility, @repositoryStatus, @createdAt, @updatedAt)`
+                 @defaultBranch, @repositoryVisibility, @repositoryStatus, @createdAt, @updatedAt)
+         RETURNING id`
       )
       .run({ ...project, createdAt: timestamp, updatedAt: timestamp });
 
-    db.prepare(
+    await db.prepare(
       `INSERT INTO repository_analyses (project_id, status, html_url, repo_description, primary_language, languages_json,
                                         stars, forks, open_issues, size_kb, archived, pushed_at, root_entries_json,
                                         source_files_json, total_files, total_directories, tree_truncated,
@@ -139,10 +139,10 @@ export function insertProject(project, analysis) {
     });
 
     return Number(lastInsertRowid);
-  })();
+  });
 }
 
 /** Deletes a project (documents and analysis cascade). Returns true if a row was deleted. */
-export function deleteProjectById(id) {
-  return getDb().prepare('DELETE FROM projects WHERE id = ?').run(id).changes > 0;
+export async function deleteProjectById(id) {
+  return (await getDb().prepare('DELETE FROM projects WHERE id = ?').run(id)).changes > 0;
 }

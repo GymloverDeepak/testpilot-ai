@@ -2,8 +2,8 @@
 import * as documentService from '../services/document.service.js';
 
 /** Runs before the upload body is read: rejects missing or full projects early. */
-export function checkUploadAllowed(req, res, next) {
-  documentService.assertCanUpload(req.validated.params.id);
+export async function checkUploadAllowed(req, res, next) {
+  await documentService.assertCanUpload(req.validated.params.id);
   next();
 }
 
@@ -16,8 +16,8 @@ export async function uploadDocuments(req, res) {
   });
 }
 
-export function listDocuments(req, res) {
-  const documents = documentService.listDocuments(req.validated.params.id);
+export async function listDocuments(req, res) {
+  const documents = await documentService.listDocuments(req.validated.params.id);
   res.json({ success: true, message: 'Documents retrieved successfully', data: documents });
 }
 
@@ -27,8 +27,8 @@ export async function deleteDocument(req, res) {
   res.json({ success: true, message: 'Document deleted successfully', data: result });
 }
 
-export function getDocumentText(req, res) {
+export async function getDocumentText(req, res) {
   const { id, documentId } = req.validated.params;
-  const result = documentService.getDocumentText(id, documentId);
+  const result = await documentService.getDocumentText(id, documentId);
   res.json({ success: true, message: 'Document text retrieved successfully', data: result });
 }

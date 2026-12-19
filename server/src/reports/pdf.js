@@ -258,9 +258,9 @@ function render(doc, data, { formatDateTime, formatDuration }) {
         r.checks.map((c) => `${c.status === 'passed' ? '[PASS]' : c.status === 'failed' ? '[FAIL]' : '[N/A] '} ${c.label}${c.actual ? ` - ${c.actual}` : ''}`).join('\n')
       );
     }
-    if (r.status === 'FAILED' && r.screenshotAbs) {
+    if (r.status === 'FAILED' && r.screenshotImage) {
       try {
-        const img = doc.openImage(r.screenshotAbs);
+        const img = doc.openImage(r.screenshotImage);
         const maxW = Math.min(width - 110, 360);
         const scale = Math.min(maxW / img.width, 220 / img.height);
         const w = img.width * scale;

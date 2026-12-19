@@ -1,6 +1,6 @@
 // Data access for AI test generations, test cases and their review history.
 // All queries are parameterized.
-import { getDb, now } from './database.js';
+import { getDb, now, transaction } from './database.js';
 
 const parseJson = (text, fallback) => {
   try {
@@ -55,19 +55,20 @@ const toGeneration = (row) => ({
 // ----- Generations -----
 
 /** Creates a generation in the "running" state; returns its id. */
-export function insertGeneration({ projectId, modelName, requestedCount, categories, contextSummary }) {
-  const { lastInsertRowid } = getDb()
+export async function insertGeneration({ projectId, modelName, requestedCount, categories, contextSummary }) {
+  const { lastInsertRowid } = await getDb()
     .prepare(
       `INSERT INTO test_generations (project_id, model_name, generation_status, requested_count, categories_json,
                                      context_summary, created_at)
-       VALUES (?, ?, 'running', ?, ?, ?, ?)`
+       VALUES (?, ?, 'running', ?, ?, ?, ?)
+       RETURNING id`
     )
     .run(projectId, modelName, requestedCount, JSON.stringify(categories), JSON.stringify(contextSummary), now());
   return Number(lastInsertRowid);
 }
 
-export function markGenerationFailed(generationId, errorMessage) {
-  getDb()
+export async function markGenerationFailed(generationId, errorMessage) {
+  await getDb()
     .prepare(
       `UPDATE test_generations SET generation_status = 'failed', error_message = ?, completed_at = ?
        WHERE id = ? AND generation_status = 'running'`
@@ -76,21 +77,21 @@ export function markGenerationFailed(generationId, errorMessage) {
 }
 
 /** True if the project has a generation in progress. */
-export function hasRunningGeneration(projectId) {
+export async function hasRunningGeneration(projectId) {
   return Boolean(
-    getDb().prepare(`SELECT 1 FROM test_generations WHERE project_id = ? AND generation_status = 'running'`).get(projectId)
+    await getDb().prepare(`SELECT 1 FROM test_generations WHERE project_id = ? AND generation_status = 'running'`).get(projectId)
   );
 }
 
-export function findGeneration(generationId) {
-  const row = getDb().prepare('SELECT * FROM test_generations WHERE id = ?').get(generationId);
+export async function findGeneration(generationId) {
+  const row = await getDb().prepare('SELECT * FROM test_generations WHERE id = ?').get(generationId);
   return row ? toGeneration(row) : null;
 }
 
-export function findGenerationsByProject(projectId) {
-  return getDb()
+export async function findGenerationsByProject(projectId) {
+  return (await getDb()
     .prepare('SELECT * FROM test_generations WHERE project_id = ? ORDER BY created_at DESC, id DESC')
-    .all(projectId)
+    .all(projectId))
     .map(toGeneration);
 }
 
@@ -98,9 +99,8 @@ export function findGenerationsByProject(projectId) {
  * Saves validated test cases and completes the generation in one transaction.
  * `testCases` use the API field names (camelCase), already normalized.
  */
-export function completeGeneration(generationId, projectId, testCases, { discardedCount, duplicateCount, notes }) {
-  const db = getDb();
-  return db.transaction(() => {
+export async function completeGeneration(generationId, projectId, testCases, { discardedCount, duplicateCount, notes }) {
+  return transaction(async (db) => {
     const timestamp = now();
     const insert = db.prepare(
       `INSERT INTO test_cases (project_id, generation_id, title, module, description, category, priority, preconditions,
@@ -111,7 +111,7 @@ export function completeGeneration(generationId, projectId, testCases, { discard
                'PENDING', @timestamp, @timestamp)`
     );
     for (const testCase of testCases) {
-      insert.run({
+      await insert.run({
         projectId,
         generationId,
         title: testCase.title,
@@ -129,13 +129,13 @@ export function completeGeneration(generationId, projectId, testCases, { discard
         timestamp,
       });
     }
-    db.prepare(
+    await db.prepare(
       `UPDATE test_generations
        SET generation_status = 'completed', generated_count = ?, discarded_count = ?, duplicate_count = ?,
            ai_notes = ?, completed_at = ?
        WHERE id = ?`
     ).run(testCases.length, discardedCount, duplicateCount, notes || null, timestamp, generationId);
-  })();
+  });
 }
 
 // ----- Test cases -----
@@ -145,14 +145,14 @@ const LIST_SELECT = `
   FROM test_cases tc
   JOIN projects p ON p.id = tc.project_id`;
 
-/** Escapes LIKE wildcards so user search text is matched literally. */
-const likePattern = (text) => `%${text.replace(/[\\%_]/g, (c) => `\\${c}`)}%`;
+/** Escapes LIKE wildcards so user search text is matched literally; lower-cased for a case-insensitive match. */
+const likePattern = (text) => `%${text.toLowerCase().replace(/[\\%_]/g, (c) => `\\${c}`)}%`;
 
 /**
  * Lists test cases with optional filters:
  * { projectId, generationId, category, priority, status, search }.
  */
-export function findTestCases(filters = {}) {
+export async function findTestCases(filters = {}) {
   const where = [];
   const params = {};
   if (filters.projectId) {
@@ -177,31 +177,31 @@ export function findTestCases(filters = {}) {
   }
   if (filters.search) {
     where.push(
-      `(tc.title LIKE @search ESCAPE '\\' OR tc.module LIKE @search ESCAPE '\\' OR tc.description LIKE @search ESCAPE '\\' OR tc.expected_result LIKE @search ESCAPE '\\')`
+      `(lower(tc.title) LIKE @search ESCAPE '\\' OR lower(tc.module) LIKE @search ESCAPE '\\' OR lower(tc.description) LIKE @search ESCAPE '\\' OR lower(tc.expected_result) LIKE @search ESCAPE '\\')`
     );
     params.search = likePattern(filters.search);
   }
   const sql = `${LIST_SELECT} ${where.length ? `WHERE ${where.join(' AND ')}` : ''}
     ORDER BY tc.created_at DESC, tc.id DESC LIMIT 5000`;
-  return getDb().prepare(sql).all(params).map(toTestCase);
+  return (await getDb().prepare(sql).all(params)).map(toTestCase);
 }
 
-export function findTestCase(testCaseId) {
-  const row = getDb().prepare(`${LIST_SELECT} WHERE tc.id = ?`).get(testCaseId);
+export async function findTestCase(testCaseId) {
+  const row = await getDb().prepare(`${LIST_SELECT} WHERE tc.id = ?`).get(testCaseId);
   return row ? toTestCase(row) : null;
 }
 
 /** Normalized titles of a project's test cases (for duplicate detection). */
-export function findTestCaseTitles(projectId) {
-  return getDb()
+export async function findTestCaseTitles(projectId) {
+  return (await getDb()
     .prepare('SELECT title FROM test_cases WHERE project_id = ? ORDER BY created_at DESC, id DESC')
-    .all(projectId)
+    .all(projectId))
     .map((row) => row.title);
 }
 
 /** Review counts: { total, PENDING, APPROVED, REJECTED }, optionally for one project. */
-export function countTestCasesByStatus(projectId = null) {
-  const rows = getDb()
+export async function countTestCasesByStatus(projectId = null) {
+  const rows = await getDb()
     .prepare(
       `SELECT review_status, COUNT(*) AS n FROM test_cases
        ${projectId ? 'WHERE project_id = ?' : ''} GROUP BY review_status`
@@ -215,13 +215,13 @@ export function countTestCasesByStatus(projectId = null) {
   return counts;
 }
 
-export function findReviewHistory(testCaseId) {
-  return getDb()
+export async function findReviewHistory(testCaseId) {
+  return (await getDb()
     .prepare(
       `SELECT id, action, previous_status, new_status, changed_at FROM test_case_review_history
        WHERE test_case_id = ? ORDER BY changed_at, id`
     )
-    .all(testCaseId)
+    .all(testCaseId))
     .map((row) => ({
       id: row.id,
       action: row.action,
@@ -236,20 +236,19 @@ export function findReviewHistory(testCaseId) {
  * matches when the status is still `expectedStatus`, so concurrent reviews
  * cannot both apply. Returns false if the status had changed.
  */
-export function changeReviewStatus(testCaseId, expectedStatus, newStatus, action) {
-  const db = getDb();
-  return db.transaction(() => {
+export async function changeReviewStatus(testCaseId, expectedStatus, newStatus, action) {
+  return transaction(async (db) => {
     const timestamp = now();
-    const { changes } = db
+    const { changes } = await db
       .prepare('UPDATE test_cases SET review_status = ?, updated_at = ? WHERE id = ? AND review_status = ?')
       .run(newStatus, timestamp, testCaseId, expectedStatus);
     if (!changes) return false;
-    db.prepare(
+    await db.prepare(
       `INSERT INTO test_case_review_history (test_case_id, action, previous_status, new_status, changed_at)
        VALUES (?, ?, ?, ?, ?)`
     ).run(testCaseId, action, expectedStatus, newStatus, timestamp);
     return true;
-  })();
+  });
 }
 
 const EDITABLE_COLUMNS = {
@@ -269,9 +268,8 @@ const EDITABLE_COLUMNS = {
  * Applies an edit. An edited test case goes back to PENDING (its content changed
  * after review), which is recorded in the review history.
  */
-export function updateTestCase(testCaseId, changes, currentStatus) {
-  const db = getDb();
-  return db.transaction(() => {
+export async function updateTestCase(testCaseId, changes, currentStatus) {
+  return transaction(async (db) => {
     const timestamp = now();
     const sets = [];
     const params = { id: testCaseId, timestamp };
@@ -282,10 +280,10 @@ export function updateTestCase(testCaseId, changes, currentStatus) {
       params[field] = mapping[1](value);
     }
     sets.push("review_status = 'PENDING'", 'edited_at = @timestamp', 'updated_at = @timestamp');
-    db.prepare(`UPDATE test_cases SET ${sets.join(', ')} WHERE id = @id`).run(params);
-    db.prepare(
+    await db.prepare(`UPDATE test_cases SET ${sets.join(', ')} WHERE id = @id`).run(params);
+    await db.prepare(
       `INSERT INTO test_case_review_history (test_case_id, action, previous_status, new_status, changed_at)
        VALUES (?, 'EDIT', ?, 'PENDING', ?)`
     ).run(testCaseId, currentStatus, timestamp);
-  })();
+  });
 }

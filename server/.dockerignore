@@ -1,0 +1,10 @@
+node_modules
+data
+test
+scripts
+.env
+.env.*
+!.env.example
+*.db
+*.db-*
+*.log

@@ -60,15 +60,68 @@ function readMs(name, fallback, min, max) {
 
 const dataDir = path.resolve(SERVER_ROOT, process.env.DATA_DIR || 'data');
 
+/**
+ * PostgreSQL connection (server-only, never sent to the browser or logged). When unset, an
+ * embedded PostgreSQL (PGlite) in DATA_DIR/pgdata is used for local development and tests.
+ * TLS is verified unless DATABASE_SSL=false (only for a local PostgreSQL without TLS).
+ */
+function readDatabaseUrl() {
+  const raw = (process.env.DATABASE_URL || '').trim();
+  if (!raw) return '';
+  let url;
+  try {
+    url = new URL(raw);
+  } catch {
+    throw new Error('DATABASE_URL is not a valid connection string.');
+  }
+  if (!['postgres:', 'postgresql:'].includes(url.protocol)) throw new Error('DATABASE_URL must start with postgresql://');
+  // TLS is configured explicitly (verified certificates), so the libpq-style sslmode flag is dropped.
+  url.searchParams.delete('sslmode');
+  return url.toString();
+}
+
+/** Allowed browser origins for CORS: CLIENT_URL, comma-separated (e.g. the Vercel URL). */
+function readClientUrls() {
+  const list = (process.env.CLIENT_URL || 'http://localhost:5173')
+    .split(',')
+    .map((v) => v.trim().replace(/\/+$/, ''))
+    .filter(Boolean);
+  for (const origin of list) {
+    let url;
+    try {
+      url = new URL(origin);
+    } catch {
+      throw new Error(`CLIENT_URL contains an invalid URL: ${origin}`);
+    }
+    if (url.origin !== origin) throw new Error(`CLIENT_URL entries must be bare origins such as https://app.example.com (got ${origin}).`);
+  }
+  return list;
+}
+
+function readPoolSize() {
+  if (!process.env.DATABASE_POOL_SIZE) return 5;
+  const value = Number(process.env.DATABASE_POOL_SIZE);
+  if (!Number.isInteger(value) || value < 1 || value > 20) throw new Error('DATABASE_POOL_SIZE must be a whole number between 1 and 20.');
+  return value;
+}
+
 const env = {
   nodeEnv: process.env.NODE_ENV || 'development',
   port: Number(process.env.PORT) || 5000,
-  clientUrl: process.env.CLIENT_URL || 'http://localhost:5173',
+  clientUrls: readClientUrls(),
 
-  // Storage: SQLite database and uploaded documents (kept out of Git and out of the client).
+  // Storage. Local development (no DATABASE_URL): the SQLite database, uploads and screenshots
+  // in DATA_DIR (server/data/), exactly as before. Production (DATABASE_URL, e.g. Neon):
+  // PostgreSQL, with screenshots and extracted document text stored in the database.
   dataDir,
   databaseFile: path.join(dataDir, 'testpilot.db'),
   uploadsDir: path.join(dataDir, 'uploads'),
+  screenshotsDir: path.join(dataDir, 'screenshots'),
+  databaseUrl: readDatabaseUrl(),
+  // Tests only: DATABASE_DRIVER=pglite runs the PostgreSQL dialect on an embedded database.
+  databaseDriver: (process.env.DATABASE_DRIVER || '').trim().toLowerCase(),
+  databaseSsl: (process.env.DATABASE_SSL || 'true').trim().toLowerCase() !== 'false',
+  databasePoolSize: readPoolSize(),
 
   // GitHub. The token is server-only and must never be sent to the client or logged.
   githubApiBaseUrl: readGitHubApiBaseUrl(),
@@ -81,7 +134,6 @@ const env = {
 
   // Playwright test execution (Phase 5). Timeouts are configurable; Chromium runs headless
   // unless EXECUTION_HEADLESS=false (useful for watching a run locally).
-  screenshotsDir: path.join(dataDir, 'screenshots'),
   execution: {
     actionTimeoutMs: readMs('EXECUTION_ACTION_TIMEOUT_MS', 10000, 1000, 60000),
     navigationTimeoutMs: readMs('EXECUTION_NAVIGATION_TIMEOUT_MS', 30000, 5000, 120000),

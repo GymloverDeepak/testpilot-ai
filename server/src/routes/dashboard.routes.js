@@ -18,11 +18,11 @@ const dashboardQuery = z.object({
 });
 
 // GET /api/dashboard?projectId=  (all projects when omitted)
-router.get('/', validate({ query: dashboardQuery }), (req, res) => {
+router.get('/', validate({ query: dashboardQuery }), async (req, res) => {
   const { projectId } = req.validated.query;
-  if (projectId && !findProjectById(projectId)) throw new ApiError(404, 'Project not found.', { code: 'PROJECT_NOT_FOUND' });
+  if (projectId && !(await findProjectById(projectId))) throw new ApiError(404, 'Project not found.', { code: 'PROJECT_NOT_FOUND' });
   res.set('Cache-Control', 'no-store');
-  res.json({ success: true, message: 'Dashboard statistics', data: getDashboardData({ projectId }) });
+  res.json({ success: true, message: 'Dashboard statistics', data: await getDashboardData({ projectId }) });
 });
 
 export default router;

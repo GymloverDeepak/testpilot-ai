@@ -91,8 +91,8 @@ function languageShares(languages = {}) {
  *   `context` is what Gemini receives; `summary` (no document text) is safe to
  *   return to the client and to store.
  */
-export function buildProjectContext(projectId) {
-  const project = findProjectById(projectId);
+export async function buildProjectContext(projectId) {
+  const project = await findProjectById(projectId);
   if (!project) throw new ApiError(404, 'Project not found.', { code: 'PROJECT_NOT_FOUND' });
   const repo = project.repository;
 
@@ -106,7 +106,7 @@ export function buildProjectContext(projectId) {
     .slice(0, CONTEXT_LIMITS.sourceFiles);
 
   // Documents: usable text only, cleaned, de-duplicated, prioritized and limited.
-  const allDocs = findDocumentTextsByProject(projectId);
+  const allDocs = await findDocumentTextsByProject(projectId);
   const seenParagraphs = new Set();
   const usable = [];
   for (const doc of allDocs) {
@@ -136,7 +136,7 @@ export function buildProjectContext(projectId) {
     };
   });
 
-  const existingTitles = findTestCaseTitles(projectId).slice(0, CONTEXT_LIMITS.existingTitles);
+  const existingTitles = (await findTestCaseTitles(projectId)).slice(0, CONTEXT_LIMITS.existingTitles);
 
   const context = {
     project: {

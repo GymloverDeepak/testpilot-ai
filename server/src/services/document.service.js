@@ -1,6 +1,9 @@
 // Documentation uploads: validation by content (not just extension), safe
 // random storage names inside a per-project folder, and text extraction.
 // Files are never served back or executed, and file paths never leave the server.
+// Only the extracted text (stored in the database) is used by the application. Local
+// development (SQLite) also keeps the original file in DATA_DIR/uploads, as before; with
+// PostgreSQL (production, possibly without a persistent disk) the original is not kept.
 import fs from 'node:fs/promises';
 import path from 'node:path';
 import { randomUUID } from 'node:crypto';
@@ -9,6 +12,7 @@ import env from '../config/env.js';
 import ApiError from '../utils/ApiError.js';
 import * as documents from '../db/documentRepository.js';
 import { findProjectById } from '../db/projectRepository.js';
+import { storesFilesOnDisk } from '../db/database.js';
 import { extractText } from './textExtraction.service.js';
 
 export const MAX_DOCUMENT_SIZE_MB = 10;
@@ -103,16 +107,16 @@ function storedFilePath(projectId, storedFilename) {
 
 /* ------------------------------- Operations ------------------------------ */
 
-function requireProject(projectId) {
-  const project = findProjectById(projectId);
+async function requireProject(projectId) {
+  const project = await findProjectById(projectId);
   if (!project) throw new ApiError(404, 'Project not found.', { code: 'PROJECT_NOT_FOUND' });
   return project;
 }
 
 /** Throws early (before reading an upload body) if the project is missing or full. */
-export function assertCanUpload(projectId) {
-  requireProject(projectId);
-  const existing = documents.countDocuments(projectId);
+export async function assertCanUpload(projectId) {
+  await requireProject(projectId);
+  const existing = await documents.countDocuments(projectId);
   if (existing >= MAX_DOCUMENTS_PER_PROJECT) {
     throw new ApiError(409, `This project already has the maximum of ${MAX_DOCUMENTS_PER_PROJECT} documents.`, {
       code: 'DOCUMENT_LIMIT_REACHED',
@@ -120,8 +124,8 @@ export function assertCanUpload(projectId) {
   }
 }
 
-export function listDocuments(projectId) {
-  requireProject(projectId);
+export async function listDocuments(projectId) {
+  await requireProject(projectId);
   return documents.findDocumentsByProject(projectId);
 }
 
@@ -130,7 +134,7 @@ export function listDocuments(projectId) {
  * storage). All-or-nothing: if any file is invalid, nothing is saved.
  */
 export async function uploadDocuments(projectId, files) {
-  requireProject(projectId);
+  await requireProject(projectId);
   if (!files?.length) {
     throw new ApiError(400, 'Choose at least one file to upload.', { code: 'NO_FILES' });
   }
@@ -144,7 +148,7 @@ export async function uploadDocuments(projectId, files) {
     });
   }
 
-  const existingNames = new Set(documents.findDocumentsByProject(projectId).map((d) => d.originalFilename.toLowerCase()));
+  const existingNames = new Set((await documents.findDocumentsByProject(projectId)).map((d) => d.originalFilename.toLowerCase()));
   const seen = new Set();
   const duplicates = inspected.filter(({ result }) => {
     const key = result.originalFilename.toLowerCase();
@@ -159,22 +163,24 @@ export async function uploadDocuments(projectId, files) {
     });
   }
 
-  if (documents.countDocuments(projectId) + files.length > MAX_DOCUMENTS_PER_PROJECT) {
+  if ((await documents.countDocuments(projectId)) + files.length > MAX_DOCUMENTS_PER_PROJECT) {
     throw new ApiError(409, `A project can have at most ${MAX_DOCUMENTS_PER_PROJECT} documents.`, { code: 'DOCUMENT_LIMIT_REACHED' });
   }
 
-  const folder = projectFolder(projectId);
-  await fs.mkdir(folder, { recursive: true });
+  const keepFiles = storesFilesOnDisk();
+  if (keepFiles) await fs.mkdir(projectFolder(projectId), { recursive: true });
 
   const written = [];
   try {
     const records = [];
     for (const { file, result } of inspected) {
       const storedFilename = `${randomUUID()}.${STORED_EXTENSION[result.type.mimeType]}`;
-      const filePath = storedFilePath(projectId, storedFilename);
-      // 'wx': never overwrite; 0o600: readable by the server user only.
-      await fs.writeFile(filePath, file.buffer, { flag: 'wx', mode: 0o600 });
-      written.push(filePath);
+      if (keepFiles) {
+        const filePath = storedFilePath(projectId, storedFilename);
+        // 'wx': never overwrite; 0o600: readable by the server user only.
+        await fs.writeFile(filePath, file.buffer, { flag: 'wx', mode: 0o600 });
+        written.push(filePath);
+      }
 
       const extraction = await extractText(file.buffer, result.type.kind, result.text);
       records.push({
@@ -188,8 +194,8 @@ export async function uploadDocuments(projectId, files) {
       });
     }
 
-    const ids = documents.insertDocuments(projectId, records, MAX_DOCUMENTS_PER_PROJECT);
-    return documents.findDocumentsByProject(projectId).filter((d) => ids.includes(d.id));
+    const ids = await documents.insertDocuments(projectId, records, MAX_DOCUMENTS_PER_PROJECT);
+    return (await documents.findDocumentsByProject(projectId)).filter((d) => ids.includes(d.id));
   } catch (err) {
     // Roll back files written by this request.
     await Promise.all(written.map((p) => fs.rm(p, { force: true })));
@@ -198,24 +204,25 @@ export async function uploadDocuments(projectId, files) {
 }
 
 export async function deleteDocument(projectId, documentId) {
-  requireProject(projectId);
-  const document = documents.findDocument(projectId, documentId);
+  await requireProject(projectId);
+  const document = await documents.findDocument(projectId, documentId);
   if (!document) throw new ApiError(404, 'Document not found.', { code: 'DOCUMENT_NOT_FOUND' });
 
-  documents.deleteDocument(projectId, documentId);
-  await fs.rm(storedFilePath(projectId, document.storedFilename), { force: true });
+  await documents.deleteDocument(projectId, documentId);
+  if (storesFilesOnDisk()) await fs.rm(storedFilePath(projectId, document.storedFilename), { force: true });
   return { id: documentId };
 }
 
 /** Extracted text of one document, shown read-only in the UI as plain text. */
-export function getDocumentText(projectId, documentId) {
-  requireProject(projectId);
-  const result = documents.findDocumentText(projectId, documentId);
+export async function getDocumentText(projectId, documentId) {
+  await requireProject(projectId);
+  const result = await documents.findDocumentText(projectId, documentId);
   if (!result) throw new ApiError(404, 'Document not found.', { code: 'DOCUMENT_NOT_FOUND' });
   return result;
 }
 
 /** Removes a project's upload folder (called after the project row is deleted). */
 export async function deleteProjectFiles(projectId) {
+  if (!storesFilesOnDisk()) return; // PostgreSQL: nothing was written to disk
   await fs.rm(projectFolder(projectId), { recursive: true, force: true });
 }

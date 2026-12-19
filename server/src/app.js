@@ -13,10 +13,10 @@ const app = express();
 // Do not advertise the framework in response headers.
 app.disable('x-powered-by');
 
-// Allow requests only from the configured React frontend.
+// Allow requests only from the configured React frontend(s) (CLIENT_URL, comma-separated).
 app.use(
   cors({
-    origin: env.clientUrl,
+    origin: env.clientUrls.length === 1 ? env.clientUrls[0] : env.clientUrls,
     credentials: true,
   })
 );

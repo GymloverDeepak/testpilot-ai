@@ -8,6 +8,9 @@ import path from 'node:path';
 export function useTempDataDir(label) {
   const dir = fs.mkdtempSync(path.join(os.tmpdir(), `testpilot-${label}-`));
   process.env.DATA_DIR = dir;
+  // Tests never use a real database server: an empty value also stops dotenv from loading
+  // DATABASE_URL from server/.env. The engine is SQLite, or embedded PostgreSQL with npm run test:pg.
+  process.env.DATABASE_URL = '';
   return dir;
 }
 

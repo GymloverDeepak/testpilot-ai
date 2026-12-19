@@ -187,13 +187,13 @@ function deduplicate(testCases, existingTitles) {
 const activeProjects = new Set();
 
 /** Context summary for the analyze endpoint (no AI call). */
-export function analyzeProject(projectId) {
-  const { summary } = buildProjectContext(projectId);
+export async function analyzeProject(projectId) {
+  const { summary } = await buildProjectContext(projectId);
   const gemini = getGeminiStatus();
   return {
     ...summary,
     gemini,
-    generationInProgress: activeProjects.has(projectId) || repository.hasRunningGeneration(projectId),
+    generationInProgress: activeProjects.has(projectId) || (await repository.hasRunningGeneration(projectId)),
     readyForGeneration: gemini.configured,
   };
 }
@@ -204,24 +204,37 @@ export function analyzeProject(projectId) {
  * @param {{ count: number, categories: string[] }} options (already validated)
  */
 export async function generateTestCases(projectId, { count, categories }) {
-  const { context, summary, knownSources } = buildProjectContext(projectId); // 404 if missing
+  const { context, summary, knownSources } = await buildProjectContext(projectId); // 404 if missing
   assertGeminiConfigured(); // 503 before anything is stored
 
-  if (activeProjects.has(projectId) || repository.hasRunningGeneration(projectId)) {
-    throw new ApiError(409, 'Test cases are already being generated for this project. Wait for it to finish.', {
+  const inProgress = () =>
+    new ApiError(409, 'Test cases are already being generated for this project. Wait for it to finish.', {
       code: 'GENERATION_IN_PROGRESS',
     });
-  }
+  // Claim the project synchronously (no await between the check and the claim), then check the database.
+  if (activeProjects.has(projectId)) throw inProgress();
   activeProjects.add(projectId);
+  let generationId;
+  try {
+    if (await repository.hasRunningGeneration(projectId)) throw inProgress();
+  } catch (err) {
+    activeProjects.delete(projectId);
+    throw err;
+  }
 
   const allowedCategories = CATEGORIES.filter((c) => categories.includes(c));
-  const generationId = repository.insertGeneration({
+  try {
+    generationId = await repository.insertGeneration({
     projectId,
     modelName: env.geminiModel,
     requestedCount: count,
     categories: allowedCategories,
     contextSummary: summary,
   });
+  } catch (err) {
+    activeProjects.delete(projectId);
+    throw err;
+  }
 
   try {
     const responseJsonSchema = buildResponseJsonSchema(allowedCategories);
@@ -253,21 +266,21 @@ export async function generateTestCases(projectId, { count, categories }) {
       });
     }
 
-    const { unique, duplicates } = deduplicate(attempt.valid, repository.findTestCaseTitles(projectId));
+    const { unique, duplicates } = deduplicate(attempt.valid, await repository.findTestCaseTitles(projectId));
     const toSave = unique.slice(0, count);
-    repository.completeGeneration(generationId, projectId, toSave, {
+    await repository.completeGeneration(generationId, projectId, toSave, {
       discardedCount: attempt.invalidCount,
       duplicateCount: duplicates,
       notes: attempt.notes,
     });
 
     return {
-      generation: repository.findGeneration(generationId),
-      testCases: repository.findTestCases({ generationId }),
+      generation: await repository.findGeneration(generationId),
+      testCases: await repository.findTestCases({ generationId }),
     };
   } catch (err) {
     const message = err instanceof ApiError ? err.message : 'Unexpected error while generating test cases.';
-    repository.markGenerationFailed(generationId, message);
+    await repository.markGenerationFailed(generationId, message).catch(() => {});
     if (err instanceof ApiError) err.generationId = generationId;
     throw err;
   } finally {
