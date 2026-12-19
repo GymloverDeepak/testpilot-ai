@@ -116,10 +116,10 @@ export default function Header() {
             trigger={
               <>
                 <span className="flex h-8 w-8 items-center justify-center rounded-lg bg-gradient-to-br from-violet-500 to-primary-500 text-xs font-semibold text-white">
-                  DU
+                  LU
                 </span>
                 <span className="hidden text-left lg:block">
-                  <span className="block text-sm leading-tight font-medium text-slate-100">Demo User</span>
+                  <span className="block text-sm leading-tight font-medium text-slate-100">Local User</span>
                   <span className="block text-xs leading-tight text-slate-500">Local workspace</span>
                 </span>
                 <ChevronDown size={16} className="mr-1 hidden lg:block" aria-hidden="true" />
@@ -127,7 +127,7 @@ export default function Header() {
             }
           >
             <div className="border-b border-navy-700 px-3 pt-1 pb-3">
-              <p className="text-sm font-medium text-white">Demo User</p>
+              <p className="text-sm font-medium text-white">Local User</p>
               <p className="text-xs text-slate-500">User accounts are not enabled yet</p>
             </div>
             <div className="py-1">

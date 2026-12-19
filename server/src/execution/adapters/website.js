@@ -6,8 +6,11 @@
 // links). Everything they cannot observe is reported as not verifiable, so the
 // result is Blocked, never Passed.
 //
-// Safety: read-only. The scenarios only open pages of the target origin, scroll,
-// open menus and follow same-origin links. They never fill or submit forms,
+// Safety: read-only apart from two harmless inputs. The scenarios open pages of
+// the target origin, scroll, open menus and follow same-origin links. The only
+// typing: a sign-in form may be submitted once with obviously invalid credentials
+// (never when it has a CAPTCHA; CAPTCHAs are never solved), and a value may be
+// typed into a number or search field without submitting anything. They never
 // download files or click other buttons. The runner blocks every other origin.
 import { checkApplicationUrlSyntax } from '../../utils/networkSafety.js';
 
@@ -136,6 +139,64 @@ const navigationLinks = (page) =>
       .filter(Boolean)
   );
 
+/** Visible sign-in form on the current page: { user, password, submit, captcha } locators/text, or null. */
+async function findSignInForm(page) {
+  const password = page.locator('input[type=password]:visible').first();
+  if (!(await password.count())) return null;
+  const user = page
+    .locator('input[type=email]:visible, input[type=text]:visible, input:not([type]):visible')
+    .filter({ hasNot: page.locator('[placeholder*="captcha" i]') })
+    .first();
+  const submit = page
+    .locator('button:visible, input[type=submit]:visible')
+    .filter({ hasText: /log ?in|sign ?in|submit|continue/i })
+    .first();
+  const anySubmit = (await submit.count()) ? submit : page.locator('button[type=submit]:visible, input[type=submit]:visible').first();
+  const captcha = await page.evaluate(() => {
+    const iframe = [...document.querySelectorAll('iframe')].find((f) => /recaptcha|hcaptcha|turnstile|captcha/i.test(f.src || ''));
+    if (iframe) return 'an embedded CAPTCHA widget';
+    const el = [...document.querySelectorAll('label, input, p, span, div')].find(
+      (n) => n.children.length === 0 && /captcha/i.test(`${n.textContent || ''} ${n.getAttribute?.('placeholder') || ''}`)
+    );
+    return el ? `"${(el.textContent || el.getAttribute('placeholder') || 'CAPTCHA').trim().slice(0, 60)}"` : '';
+  });
+  return {
+    user: (await user.count()) ? user : null,
+    password,
+    submit: (await anySubmit.count()) ? anySubmit : null,
+    captcha,
+  };
+}
+
+/** "Username: wrong_user; Password: x" -> { username: 'wrong_user', password: 'x' } */
+function credentialsFromData(testData) {
+  const pick = (key) => new RegExp(`${key}\\s*[:=]\\s*([^;,\\n]+)`, 'i').exec(testData || '')?.[1]?.trim() || '';
+  return { username: pick('(?:user ?name|email|user)'), password: pick('password') };
+}
+
+/** Readable feature name: module "WaterTracker" -> "Water Tracker", "BmiScreen" -> "Bmi". */
+export function featureName(testCase) {
+  const module = String(testCase.module || '').trim();
+  if (/^[A-Z][A-Za-z0-9]+$/.test(module)) {
+    const words = module.replace(/(Screen|Page|View|Component|Section)$/, '').replace(/([a-z0-9])([A-Z])/g, '$1 $2');
+    if (words.trim()) return words.trim();
+  }
+  if (module && !/[-_/]/.test(module)) return module;
+  return normalize(String(testCase.title || '').replace(/^verify\s+(that\s+)?/i, '')).slice(0, 60);
+}
+
+/** Counts visible inputs and non-navigation buttons on the page. */
+const interactiveControls = (page) =>
+  page.evaluate(() => {
+    const visible = (el) => {
+      const r = el.getBoundingClientRect();
+      return r.width > 0 && r.height > 0 && getComputedStyle(el).visibility !== 'hidden';
+    };
+    const inputs = [...document.querySelectorAll('input:not([type=hidden]), select, textarea')].filter(visible).length;
+    const buttons = [...document.querySelectorAll('button, [role=button]')].filter((b) => visible(b) && !b.closest('header, nav, [role=navigation]')).length;
+    return { inputs, buttons };
+  });
+
 // Generic expectations that need application-specific automation.
 const NEEDS_APP_AUTOMATION = [
   [/statistic|stat cards?|counters?\b|charts?\b|graphs?\b/i, 'Statistics are shown'],
@@ -207,7 +268,192 @@ function healthChecks(scenario) {
   };
 }
 
+const SIGN_IN = /\b(log ?in|sign ?in)\b/i;
+const BAD_CREDENTIALS = /\b(invalid|wrong|incorrect|bad)\b/i;
+
+/** Opens the site and returns the sign-in form, following a same-origin "Log in" link if needed. */
+async function openSignIn(page, t) {
+  await openSite(page, t);
+  let form = await findSignInForm(page);
+  if (!form) {
+    const link = page.locator('a[href]:visible, button:visible').filter({ hasText: /^\s*(log ?in|sign ?in)\s*$/i }).first();
+    if (await link.count()) {
+      t.step('Open the sign-in page through the "Log in" link');
+      await link.click();
+      await page.waitForLoadState('load', { timeout: 10000 }).catch(() => {});
+      await page.waitForTimeout(800);
+      if (new URL(page.url()).origin === t.baseUrl) form = await findSignInForm(page);
+    }
+  }
+  return form;
+}
+
+const box = async (locator) => (locator ? locator.boundingBox() : null);
+const overlaps = (a, b) => a && b && a.x < b.x + b.width && b.x < a.x + a.width && a.y < b.y + b.height && b.y < a.y + a.height;
+
 const scenarios = [
+  {
+    id: 'website-sign-in-form',
+    title: 'Sign-in form is shown',
+    verifies: 'The sign-in page shows a username/email field, a password field and a sign-in button, laid out without overlapping and inside the window.',
+    matches: (tc) => SIGN_IN.test(tc.title || '') && /\b(render|renders|display|displays|visible|fields?|shown|appear)/i.test(tc.title || '') && !BAD_CREDENTIALS.test(tc.title || '') && !/valid credentials|success/i.test(tc.title || ''),
+    async run(page, t) {
+      const form = await openSignIn(page, t);
+      if (!form) {
+        t.unverifiable('A sign-in form is shown', `No password field on ${page.url()} or behind a "Log in" link; this website has no sign-in form to check.`);
+        return;
+      }
+      const userText = form.user ? `${(await form.user.getAttribute('type')) || 'text'} field "${(await form.user.getAttribute('placeholder')) || (await form.user.getAttribute('name')) || ''}"` : '';
+      t.check('A username or email field is visible', Boolean(form.user), form.user ? `Found ${userText}.` : 'No visible text or email field next to the password field.');
+      t.check('A password field is visible', true, `Found password field "${(await form.password.getAttribute('placeholder')) || ''}".`);
+      const label = form.submit ? normalize((await form.submit.innerText().catch(() => '')) || (await form.submit.getAttribute('value')) || '') : '';
+      t.check('A sign-in button is visible', Boolean(form.submit), form.submit ? `Button "${label}".` : 'No visible sign-in or submit button.');
+      if (t.expects(/align|layout|overlap|position/i)) {
+        const boxes = { user: await box(form.user), password: await box(form.password), button: await box(form.submit) };
+        const parts = Object.entries(boxes).filter(([, b]) => b);
+        const clash = parts.flatMap(([a, ba], i) => parts.slice(i + 1).filter(([, bb]) => overlaps(ba, bb)).map(([b]) => `${a}/${b}`));
+        const width = await page.evaluate(() => window.innerWidth);
+        const outside = parts.filter(([, b]) => b.x < 0 || b.x + b.width > width + 1).map(([n]) => n);
+        const fields = [boxes.user, boxes.password].filter(Boolean);
+        const lined = fields.length < 2 || Math.abs(fields[0].x - fields[1].x) <= 4 || Math.abs(fields[0].x + fields[0].width / 2 - (fields[1].x + fields[1].width / 2)) <= 4;
+        t.check(
+          'The fields and button are aligned (no overlap, inside the window, fields lined up)',
+          !clash.length && !outside.length && lined,
+          clash.length ? `Overlapping: ${clash.join(', ')}.` : outside.length ? `Outside the window: ${outside.join(', ')}.` : lined ? 'No overlap; the fields share the same left edge or centre.' : `The fields are not lined up (left edges ${Math.round(fields[0].x)} px and ${Math.round(fields[1].x)} px).`
+        );
+      }
+    },
+  },
+  {
+    id: 'website-invalid-sign-in',
+    title: 'Sign-in with invalid credentials is refused',
+    verifies: 'Submitting the sign-in form once with obviously invalid credentials keeps the user on the sign-in form and shows an error message. Never attempted when the form has a CAPTCHA.',
+    matches: (tc) => SIGN_IN.test(`${tc.title} ${tc.module || ''}`) && BAD_CREDENTIALS.test(tc.title || ''),
+    async run(page, t) {
+      const form = await openSignIn(page, t);
+      if (!form) {
+        t.unverifiable('Invalid credentials are refused', `No sign-in form on ${page.url()}; this website has no sign-in to test.`);
+        return;
+      }
+      if (form.captcha) {
+        t.unverifiable(
+          'Invalid credentials are refused with an error message',
+          `The sign-in form requires a CAPTCHA (${form.captcha}). TestPilot does not solve CAPTCHAs, so no sign-in attempt was submitted.`
+        );
+        return;
+      }
+      if (!form.user || !form.submit) {
+        t.unverifiable('Invalid credentials are refused', 'The sign-in form has no recognisable username field or sign-in button.');
+        return;
+      }
+      const data = credentialsFromData(t.testData);
+      const isEmail = (await form.user.getAttribute('type')) === 'email';
+      const username = isEmail ? 'testpilot.invalid@example.invalid' : data.username || 'testpilot_invalid_user';
+      const password = data.password || 'testpilot-invalid-password';
+      const urlBefore = page.url();
+      const textBefore = normalize(await page.locator('body').innerText().catch(() => ''));
+      t.step(`Enter invalid credentials (user "${username}") and submit once`);
+      await form.user.fill(username);
+      await form.password.fill(password);
+      await form.submit.click();
+      await page.waitForTimeout(3000);
+      const still = await findSignInForm(page);
+      t.check('Access is denied (the sign-in form is still shown)', Boolean(still), still ? `Still on the sign-in form (${page.url()}).` : `The sign-in form disappeared; now on ${page.url()} (was ${urlBefore}).`);
+      const message = await page.evaluate((before) => {
+        const alert = [...document.querySelectorAll('[role=alert], [aria-live]')].map((n) => n.innerText.trim()).find(Boolean);
+        if (alert) return alert;
+        const lines = document.body.innerText.split('\n').map((l) => l.trim()).filter(Boolean);
+        return lines.find((l) => !before.includes(l) && /invalid|incorrect|wrong|failed|error|not (found|match|valid)|try again|denied/i.test(l)) || '';
+      }, textBefore);
+      t.check('An error message is shown', Boolean(message), message ? `Message: "${message.slice(0, 120)}".` : 'No error message appeared within 3 s.');
+    },
+  },
+  {
+    id: 'website-protected-route',
+    title: 'Protected page requires sign-in',
+    verifies: 'Opening a protected address in a fresh, signed-out browser leads to the sign-in form instead of the protected content.',
+    matches: (tc) => /\b(private|protected|restricted|unauthenticated|unauthori[sz]ed|without (log ?in|login|authentication|signing in))\b/i.test(`${tc.title} ${tc.module || ''}`) || /privateroute/i.test(tc.module || ''),
+    async run(page, t) {
+      const text = `${t.testData}\n${(t.testCase.testSteps || []).join('\n')}`;
+      const explicit = [...text.matchAll(/(?:^|[\s"'(])(\/[a-z0-9][\w\-/]*)/gi)].map((m) => m[1]);
+      const paths = explicit.length ? [...new Set(explicit)].slice(0, 3) : ['/'];
+      if (!explicit.length) t.note('The test case names no protected address; the site root is used.');
+      for (const path of paths) {
+        const url = new URL(path, t.baseUrl).href;
+        t.step(`Open ${url} without signing in (fresh browser context)`);
+        await page.goto(url, { waitUntil: 'load' });
+        await page.waitForLoadState('networkidle', { timeout: 5000 }).catch(() => {});
+        await page.waitForTimeout(500);
+        const form = await findSignInForm(page);
+        const shown = normalize(await page.locator('body').innerText().catch(() => ''));
+        if (form) {
+          t.check(`${path} leads to the sign-in page`, true, `Redirected to ${page.url()}; the sign-in form is shown.`);
+        } else if (!explicit.length && shown.length >= 50) {
+          t.unverifiable(`${path} requires sign-in`, `The site root (${page.url()}) is public and the test case names no protected address to try.`);
+        } else if (shown.length >= 50) {
+          t.check(`${path} leads to the sign-in page`, false, `The page was shown without signing in (${page.url()}, ${shown.length} characters of content).`);
+        } else {
+          t.unverifiable(`${path} requires sign-in`, `${page.url()} shows an empty page and no sign-in form; it cannot be told whether this address exists.`);
+        }
+      }
+    },
+  },
+  {
+    id: 'website-number-validation',
+    title: 'Number field rejects a negative value',
+    verifies: 'A number field on the page refuses a negative value or shows a validation message (the value is typed, nothing is submitted).',
+    matches: (tc) => /\bnumber|numeric/i.test(`${tc.title} ${tc.module || ''}`) && /negative/i.test(`${tc.title} ${tc.expectedResult || ''} ${tc.testData || ''}`),
+    async run(page, t) {
+      await openSite(page, t);
+      await scrollThrough(page, t);
+      const fields = page.locator('input[type=number]:visible').filter({ hasNot: page.locator('[placeholder*="captcha" i]') });
+      const count = await fields.count();
+      const real = [];
+      for (let i = 0; i < count; i += 1) {
+        const f = fields.nth(i);
+        if (!/captcha/i.test(`${await f.getAttribute('placeholder')} ${await f.getAttribute('aria-label')} ${await f.getAttribute('name')}`)) real.push(f);
+      }
+      if (!real.length) {
+        t.unverifiable('A negative number is rejected', `The website (${page.url()}) has no number input fields, so there is nothing to validate. The number fields may exist only in the app.`);
+        return;
+      }
+      const value = /-?\d+(?:\.\d+)?/.exec(t.testData)?.[0] || '-50';
+      const field = real[0];
+      t.step(`Type ${value} into the first number field and leave it (nothing is submitted)`);
+      await field.fill(value);
+      await field.blur();
+      await page.waitForTimeout(500);
+      const state = await field.evaluate((el) => ({ value: el.value, valid: el.validity.valid, invalid: el.getAttribute('aria-invalid'), msg: el.validationMessage }));
+      const message = normalize(await page.locator('[role=alert]:visible, [aria-live]:visible').first().innerText({ timeout: 500 }).catch(() => ''));
+      const rejected = state.value !== value || !state.valid || state.invalid === 'true' || /negative|must be|at least|minimum|greater|invalid/i.test(message);
+      t.check(
+        `The value ${value} is rejected or a validation message is shown`,
+        rejected,
+        rejected ? `Value now "${state.value}"; valid: ${state.valid}${state.msg ? `; browser message "${state.msg}"` : ''}${message ? `; message "${message.slice(0, 80)}"` : ''}.` : `The field accepted ${value} without any message.`
+      );
+    },
+  },
+  {
+    id: 'website-search',
+    title: 'Search field is available',
+    verifies: 'Looks for a search field on the page; checking filtered results needs automation written for the application, so the result is at best Blocked with what was found.',
+    matches: (tc) => /\bsearch/i.test(tc.title || ''),
+    async run(page, t) {
+      await openSite(page, t);
+      const field = page.locator('input[type=search]:visible, input[placeholder*="search" i]:visible, input[aria-label*="search" i]:visible, input[name*="search" i]:visible').first();
+      if (!(await field.count())) {
+        t.unverifiable('Search filters the list', `The website (${page.url()}) has no search field. The search may exist only in the app.`);
+        return;
+      }
+      const term = /search term\s*[:=]\s*([^;\n]+)/i.exec(t.testData)?.[1]?.trim() || '';
+      if (term) {
+        t.step(`Type "${term}" into the search field (nothing is submitted)`);
+        await field.fill(term);
+        await page.waitForTimeout(1000);
+      }
+      t.unverifiable('Search filters the list', 'A search field exists, but checking that the results are filtered correctly needs automation written for this application.');
+    },
+  },
   healthChecks({
     id: 'website-health',
     title: 'Page loads and renders correctly',
@@ -308,6 +554,54 @@ const scenarios = [
       );
     },
   },
+  {
+    // Last resort: no scenario can check the expected behaviour, so instead of blocking
+    // without looking, open the site and report what is actually there. Never passes.
+    id: 'website-feature-presence',
+    title: 'Feature is present on the website',
+    verifies: 'Opens the site and reports whether the feature is reachable (shown, behind sign-in, or missing). Checking its behaviour needs automation written for the application, so the result is Blocked with what was observed.',
+    matches: () => true,
+    async run(page, t) {
+      const name = featureName(t.testCase);
+      await openSite(page, t);
+      await scrollThrough(page, t);
+      const words = name.split(/\s+/).filter((w) => w.length > 1);
+      const pattern = new RegExp(words.map(escapeRegex).join('[\\s-]*'), 'i');
+      const text = await page.locator('body').innerText().catch(() => '');
+      const line = text.split('\n').map((l) => l.trim()).find((l) => pattern.test(l)) || '';
+      const signIn = await findSignInForm(page);
+      const controls = await interactiveControls(page);
+      t.step(`Looked for "${name}": ${line ? `found "${line.slice(0, 80)}"` : 'not mentioned'}; ${controls.inputs} input field(s), ${controls.buttons} button(s); sign-in form: ${signIn ? 'yes' : 'no'}.`);
+      const label = `"${normalize(t.expected).slice(0, 120) || t.testCase.title}"`;
+      if (signIn && !line) {
+        t.unverifiable(
+          label,
+          `Not reachable without signing in: ${page.url()} shows a sign-in form${signIn.captcha ? ` with a CAPTCHA (${signIn.captcha})` : ''} and "${name}" is not on it. TestPilot stores no credentials for tested sites and does not bypass sign-in.`
+        );
+      } else if (!line) {
+        t.unverifiable(label, `The website (${page.url()}) does not show "${name}" anywhere (no text, heading or link mentions it). It may exist only in the app, not on this website.`);
+      } else if (!controls.inputs) {
+        t.unverifiable(
+          label,
+          `The website only describes it ("${line.slice(0, 80)}") and has no input fields to use it${controls.buttons ? ` (only ${controls.buttons} other button(s))` : ' or buttons'}. The working feature is not part of this website.`
+        );
+      } else {
+        t.unverifiable(label, `"${name}" appears on the website ("${line.slice(0, 80)}") with ${controls.inputs} input field(s), but checking this behaviour needs automation written for this application.`);
+      }
+    },
+  },
+];
+
+const unsupported = [
+  {
+    pattern: /\bvalid credentials|\bsuccessful(ly)? (log ?in|sign ?in)|\b(log ?in|sign ?in) successfully/,
+    module: false,
+    reason: 'a successful sign-in needs a real account; TestPilot stores no passwords for tested sites, so it cannot sign in.',
+  },
+  {
+    pattern: /error ?boundary|simulated (runtime )?error|runtime errors? gracefully/,
+    reason: 'a runtime error can only be caused by changing the application code; it cannot be triggered from a browser test of the deployed site.',
+  },
 ];
 
 const features = [
@@ -316,7 +610,10 @@ const features = [
   { name: 'No horizontal overflow on desktop and phone widths', supported: true },
   { name: 'Named sections (e.g. "Features and Install sections") are present', supported: true },
   { name: 'Navigation through same-origin links and menus', supported: true },
-  { name: 'Forms, sign-in, search, calculations and in-app screens (need automation written for the application)', supported: false },
+  { name: 'Sign-in form is shown; invalid credentials refused (no CAPTCHA forms); protected pages lead to sign-in', supported: true },
+  { name: 'Number fields reject negative values (typed, never submitted)', supported: true },
+  { name: 'Other features: reports whether they are on the website, behind sign-in or missing (Blocked with the observation)', supported: true },
+  { name: 'Successful sign-in, form submission, calculations and search results (need credentials or automation written for the application)', supported: false },
 ];
 
 export default {
@@ -332,7 +629,7 @@ export default {
   },
   origin: (url) => new URL(url).origin,
   scenarios,
-  unsupported: [],
+  unsupported,
   features,
   noMatchReason:
     'Generic website checks cover page loading, layout, named sections and navigation only. This test case needs automation written for this application (for example forms, calculations, search or in-app screens). Test it manually or add a reviewed scenario.',

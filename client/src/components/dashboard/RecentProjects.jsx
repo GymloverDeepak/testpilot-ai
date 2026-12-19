@@ -11,7 +11,7 @@ import LoadingState from '../ui/LoadingState.jsx';
 import { formatRelativeTime } from '../../utils/format.js';
 
 /** The most recently updated saved projects (real data from the API). */
-export default function RecentProjects({ projects, loading, error, limit = 5 }) {
+export default function RecentProjects({ projects, loading, error, lastRuns = {}, limit = 5 }) {
   const recent = useMemo(
     () => [...projects].sort((a, b) => b.updatedAt.localeCompare(a.updatedAt)).slice(0, limit),
     [projects, limit]
@@ -41,8 +41,13 @@ export default function RecentProjects({ projects, loading, error, limit = 5 }) 
     {
       key: 'lastRun',
       header: 'Last test run',
-      // Test execution arrives in a later phase, so no saved project has runs yet.
-      render: () => <span className="text-slate-500">Not run yet</span>,
+      // lastRuns: { projectId: ISO time of the latest run } from GET /api/dashboard.
+      render: (p) =>
+        lastRuns[p.id] ? (
+          <span className="whitespace-nowrap text-slate-300">{formatRelativeTime(new Date(lastRuns[p.id]).getTime())}</span>
+        ) : (
+          <span className="text-slate-500">Not run yet</span>
+        ),
     },
     { key: 'status', header: 'Status', render: (p) => <StatusBadge status={`repo-${p.repositoryStatus}`} /> },
     {

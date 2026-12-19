@@ -45,14 +45,14 @@ function UserCard({ collapsed }) {
   return (
     <div
       className={`flex items-center gap-3 rounded-xl border border-navy-700 bg-navy-800/60 ${collapsed ? 'justify-center p-1.5' : 'p-2.5'}`}
-      title={collapsed ? 'Demo User · Local workspace' : undefined}
+      title={collapsed ? 'Local User · Local workspace' : undefined}
     >
       <span className="flex h-8 w-8 shrink-0 items-center justify-center rounded-lg bg-gradient-to-br from-violet-500 to-primary-500 text-xs font-semibold text-white">
-        DU
+        LU
       </span>
       {!collapsed && (
         <span className="min-w-0">
-          <span className="block truncate text-sm font-medium text-slate-100">Demo User</span>
+          <span className="block truncate text-sm font-medium text-slate-100">Local User</span>
           <span className="block truncate text-xs text-slate-500">Local workspace</span>
         </span>
       )}

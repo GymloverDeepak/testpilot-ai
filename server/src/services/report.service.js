@@ -44,6 +44,11 @@ function conclusionFor(summary, run, targetUrl) {
         'because the target does not offer the feature they describe or no reviewed automation matches them; each has its reason in the details.'
     );
   }
+  if (summary.notApproved) {
+    parts.push(
+      `${summary.notApproved} of the blocked or skipped test cases ${summary.notApproved === 1 ? 'was' : 'were'} not approved when the run started and ${summary.notApproved === 1 ? 'was' : 'were'} never executed.`
+    );
+  }
   if (summary.skipped) parts.push(`${summary.skipped} test case${summary.skipped === 1 ? ' was' : 's were'} skipped and not executed.`);
   if (summary.failed) {
     parts.push(
@@ -81,6 +86,8 @@ export function buildReportData(runId) {
     blocked: count('BLOCKED'),
     skipped: count('SKIPPED'),
     unfinished: count('QUEUED') + count('RUNNING'),
+    // Recorded for test cases that were not approved: never executed (part of blocked / skipped).
+    notApproved: results.filter((r) => r.notApproved).length,
   };
   summary.executed = summary.passed + summary.failed;
   summary.passRate = percent(summary.passed, summary.total);
@@ -176,6 +183,7 @@ export function toXlsx(data) {
     [{ v: 'Blocked', style: STYLE.BLOCKED }, summary.blocked],
     [{ v: 'Skipped', style: STYLE.SKIPPED }, summary.skipped],
     [L('Executed (passed + failed)'), summary.executed],
+    [L('Not approved, never executed (part of blocked / skipped)'), summary.notApproved],
     [L('Pass rate of all test cases (%)'), summary.passRate],
     [L('Pass rate of executed test cases (%)'), summary.passRateExecuted],
     [],

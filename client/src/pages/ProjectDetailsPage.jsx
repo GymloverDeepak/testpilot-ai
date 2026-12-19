@@ -34,6 +34,7 @@ import useDocumentTitle from '../hooks/useDocumentTitle.js';
 import { useProject } from '../hooks/useProjects.js';
 import { deleteProject } from '../services/project.service.js';
 import { getProjectTestCaseCounts } from '../services/testCase.service.js';
+import { listTestRuns } from '../services/testRun.service.js';
 import { deleteDocument, getDocumentText, listDocuments, uploadDocuments } from '../services/document.service.js';
 import { getErrorMessage, getFileErrors } from '../services/apiErrors.js';
 import { MAX_DOC_FILES, validateDocFiles } from '../utils/validation.js';
@@ -425,6 +426,8 @@ export default function ProjectDetailsPage() {
   const [deleting, setDeleting] = useState(false);
   const [deleteError, setDeleteError] = useState('');
   const [testCaseCounts, setTestCaseCounts] = useState(null);
+  // Latest run of this project from the database: null while loading, undefined on error, false when none.
+  const [lastRun, setLastRun] = useState(null);
 
   // Real test case review counts for this project.
   useEffect(() => {
@@ -433,6 +436,10 @@ export default function ProjectDetailsPage() {
     getProjectTestCaseCounts(id)
       .then((counts) => active && setTestCaseCounts(counts))
       .catch(() => active && setTestCaseCounts(undefined));
+    setLastRun(null);
+    listTestRuns(id)
+      .then((runs) => active && setLastRun(runs[0] || false))
+      .catch(() => active && setLastRun(undefined));
     return () => {
       active = false;
     };
@@ -551,7 +558,7 @@ export default function ProjectDetailsPage() {
                   {project.applicationUrl}
                 </span>
               </p>
-              <p className="text-xs text-slate-500">Saved only. TestPilot has not visited this URL; that happens in a later phase.</p>
+              <p className="text-xs text-slate-500">Approved test cases run against this URL on the Test Runs page.</p>
             </div>
           </Card>
 
@@ -577,7 +584,19 @@ export default function ProjectDetailsPage() {
                   'Not generated yet'
                 )}
               </DetailRow>
-              <DetailRow label="Last test run">Not run yet</DetailRow>
+              <DetailRow label="Last test run">
+                {lastRun === null ? (
+                  '…'
+                ) : lastRun === undefined ? (
+                  'Unavailable'
+                ) : lastRun ? (
+                  <Link to={`/test-runs/${lastRun.id}`} className="text-primary-300 hover:underline">
+                    RUN-{lastRun.id} · {formatDateTime(new Date(lastRun.startedAt))} · {lastRun.passed} passed, {lastRun.failed} failed, {lastRun.blocked} blocked
+                  </Link>
+                ) : (
+                  'Not run yet'
+                )}
+              </DetailRow>
             </dl>
           </Card>
         </aside>

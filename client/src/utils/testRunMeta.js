@@ -30,5 +30,16 @@ export const executedPassRate = (run) => {
   return executed ? Math.round((run.passed / executed) * 1000) / 10 : 0;
 };
 
+/** Result series for charts, in fixed order. */
+export const RESULT_SERIES = [
+  { key: 'passed', label: 'Passed' },
+  { key: 'failed', label: 'Failed' },
+  { key: 'blocked', label: 'Blocked' },
+  { key: 'skipped', label: 'Skipped' },
+];
+
+/** Chart fills matching RESULT_BAR_COLORS (emerald-500, rose-500, orange-500, slate-500). */
+export const RESULT_HEX = { passed: '#10b981', failed: '#f43f5e', blocked: '#f97316', skipped: '#64748b' };
+
 /** Bar colours per result status (green / red / orange / grey). */
 export const RESULT_BAR_COLORS = { PASSED: 'bg-emerald-500', FAILED: 'bg-rose-500', BLOCKED: 'bg-orange-500', SKIPPED: 'bg-slate-500' };

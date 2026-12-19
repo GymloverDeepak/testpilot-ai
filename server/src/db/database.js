@@ -185,6 +185,16 @@ const MIGRATIONS = [
   CREATE INDEX IF NOT EXISTS idx_run_results_run ON test_run_results (run_id, position);
   CREATE INDEX IF NOT EXISTS idx_run_results_test_case ON test_run_results (test_case_id);
   `,
+  // v5: log of generated report files (for the dashboard's activity feed). Additive only.
+  `
+  CREATE TABLE IF NOT EXISTS report_exports (
+    id         INTEGER PRIMARY KEY AUTOINCREMENT,
+    run_id     INTEGER NOT NULL REFERENCES test_runs(id) ON DELETE CASCADE,
+    format     TEXT    NOT NULL CHECK (format IN ('pdf', 'xlsx', 'csv')),
+    created_at TEXT    NOT NULL
+  );
+  CREATE INDEX IF NOT EXISTS idx_report_exports_run ON report_exports (run_id);
+  `,
 ];
 
 let db = null;

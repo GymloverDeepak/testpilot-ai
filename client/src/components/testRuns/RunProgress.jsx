@@ -27,6 +27,12 @@ export function RunCounters({ run }) {
             <Icon size={13} className={tone} aria-hidden="true" /> {label}
           </dt>
           <dd className={`mt-1 text-xl font-semibold tabular-nums ${tone}`}>{run[key]}</dd>
+          {key === 'blocked' && run.notApprovedBlocked > 0 && (
+            <p className="text-[11px] text-slate-500">{run.notApprovedBlocked} not approved, never executed</p>
+          )}
+          {key === 'skipped' && run.notApprovedSkipped > 0 && (
+            <p className="text-[11px] text-slate-500">{run.notApprovedSkipped} not approved</p>
+          )}
         </div>
       ))}
       <div className="rounded-xl border border-navy-700 bg-navy-900/50 p-3" title={`Passed of all test cases in the run. Of the executed ones (passed + failed): ${executedPassRate(run)}%.`}>

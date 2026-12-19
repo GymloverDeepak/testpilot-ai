@@ -341,7 +341,7 @@ export default function TestCaseDetailsModal({ testCase, onClose, onChange }) {
           <p className="mt-5 text-xs text-slate-500">
             Generated {formatDateTime(new Date(tc.createdAt).getTime())}
             {tc.editedAt && ` · edited ${formatDateTime(new Date(tc.editedAt).getTime())}`}. Approved test cases are not run
-            automatically; test execution comes in a later phase.
+            automatically; run them from the Test Runs page.
           </p>
         </>
       )}

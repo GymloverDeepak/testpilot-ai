@@ -1,6 +1,7 @@
 // HTTP handlers for test execution (Phase 5).
 import * as service from '../services/testRun.service.js';
 import { buildReport } from '../services/report.service.js';
+import { recordReportExport } from '../db/dashboardRepository.js';
 import ApiError from '../utils/ApiError.js';
 
 export function getExecutionStatus(req, res) {
@@ -54,6 +55,7 @@ export async function downloadReport(req, res) {
     throw new ApiError(409, 'The run is still in progress. Download the report when it has finished.', { code: 'RUN_IN_PROGRESS' });
   }
   const { buffer, contentType, filename } = await buildReport(run.id, req.validated.query.format);
+  recordReportExport(run.id, req.validated.query.format);
   res.set('Content-Type', contentType);
   res.set('Content-Disposition', `attachment; filename="${filename}"`);
   res.set('Content-Length', String(buffer.length));

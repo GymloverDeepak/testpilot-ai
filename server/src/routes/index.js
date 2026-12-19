@@ -9,6 +9,7 @@ import geminiRoutes from './gemini.routes.js';
 import testRunRoutes from './testRun.routes.js';
 import testResultRoutes from './testResult.routes.js';
 import executionRoutes from './execution.routes.js';
+import dashboardRoutes from './dashboard.routes.js';
 
 const router = Router();
 
@@ -21,5 +22,6 @@ router.use('/gemini', geminiRoutes);
 router.use('/test-runs', testRunRoutes);
 router.use('/test-results', testResultRoutes);
 router.use('/execution', executionRoutes);
+router.use('/dashboard', dashboardRoutes);
 
 export default router;

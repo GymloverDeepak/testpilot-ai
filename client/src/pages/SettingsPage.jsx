@@ -255,7 +255,7 @@ export default function SettingsPage() {
         <Card>
           <CardHeader
             title="API Integration Status"
-            description="Keys and tokens are stored on the server and never shown here. Playwright is connected in a later phase."
+            description="Keys and tokens are stored on the server and never shown here."
           />
           <ul className="divide-y divide-navy-700/70 px-5 pb-1">
             <IntegrationRow

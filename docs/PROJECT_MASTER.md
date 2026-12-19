@@ -457,3 +457,39 @@ Indexes: generations by project and by status; test cases by project and status,
     - shows a finished run only on its own project;
     - adds a per-test-case **Run** button.
 - **Bulk confirmation dialog off-screen:** the page wrapper animates `transform` (fade-in, fill mode `both`), which made it the containing block of the `position: fixed` overlay, so dialogs were centred within the whole page height. `Modal` now renders through a React portal into `document.body`. Its body scrolls internally (`min-h-0`), and its height is capped with `90dvh`.
+
+### Phase 5.3: real dashboard and reports, accurate Blocked results (2026-12-18)
+
+**Demo data removed.** The Dashboard and Reports pages read only from SQLite. `client/src/data/demoData.js` and the
+`DemoBadge`/`DemoNotice` components were deleted; placeholders such as "Last test run: Not run yet" now show the real
+latest run. API failures show a visible error (never other data); empty projects show an empty state. Both pages
+refresh every 10 s while visible and on window focus; the project filter is kept in the URL (`?projectId=`).
+
+**New endpoint:** `GET /api/dashboard?projectId=` (all projects when omitted; 404 for an unknown project, 400 for an
+invalid ID) - `server/src/db/dashboardRepository.js`. Migration v5 adds `report_exports` (run, format, time), written
+when a report is downloaded, so "report generated" appears in the activity feed. `GET /api/test-runs` now also returns
+`notApprovedBlocked` / `notApprovedSkipped`, and every result has `notApproved`.
+
+**Dashboard calculations**
+- Review status (Pending / Approved / Rejected) comes only from `test_cases.review_status`.
+- Execution results (Passed / Failed / Blocked / Skipped) come only from `test_run_results`; every stored result is
+  counted once, so a test case run three times contributes three results. Per-project rows add up to the totals.
+- "Not approved" = results recorded (with *include not approved*) for test cases that were pending or rejected when the
+  run started. They were never executed; they are part of Blocked/Skipped and shown separately. Recognised by the reason
+  text written in `planNotApproved()`; stored rows are never modified.
+- Latest result per test case = the result from the highest run ID that contains the test case, ignoring not-approved
+  recordings and unfinished rows. Test cases without such a result are "never executed".
+- Pass rate = Passed / (Passed + Failed); Blocked and Skipped are never counted as passed and are not in the
+  denominator, which is shown next to the figure.
+- Executed in browser = Passed + Failed + Blocked results that ran a scenario (`scenario_id` set).
+- Active project = at least one test run started in the last 30 days.
+- Activity = projects created, generations, approvals/rejections (from `test_case_review_history`, grouped per project,
+  action and minute), runs and report downloads. Nothing is invented; there is no history before an event was stored.
+
+**Generic website automation (no more "blocked without looking").** New reviewed scenarios in
+`adapters/website.js`: sign-in form shown (fields, button, alignment), invalid credentials refused (one attempt with
+obviously invalid data; never when a CAPTCHA is present - CAPTCHAs are not solved), protected route leads to sign-in
+(fresh signed-out context), number field rejects a negative value (typed, never submitted), search field presence, and
+a last-resort *feature presence* scenario that opens the site and reports whether the feature is shown, only described,
+behind sign-in or missing. That scenario never passes. Planner rules block, with the reason, a successful sign-in (no
+credentials are stored) and error-boundary tests (need code changes).

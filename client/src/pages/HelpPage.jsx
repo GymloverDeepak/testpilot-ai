@@ -28,8 +28,8 @@ const PIPELINE = [
   { icon: FolderGit2, title: 'Analyze the repository', text: 'TestPilot AI reads repository metadata and the file structure from the GitHub API. It never downloads, installs or runs repository code.' },
   { icon: FileSearch, title: 'Read the documentation', text: 'Text is extracted from uploaded documents and stored. It describes the expected behaviour of each feature.' },
   { icon: Sparkles, title: 'Generate test cases', text: 'Google Gemini combines both sources into sanity test cases with steps, priority, expected result, source references, assumptions and a confidence score. Every answer is validated on the server before it is saved.' },
-  { icon: UserCheck, title: 'Review and approve', text: 'Generated test cases start as Pending review. Open each one on the Test Cases page to edit, approve or reject it. Only approved tests will be executed in a later phase.' },
-  { icon: PlayCircle, title: 'Execute in a real browser', text: 'Coming in a later phase: Playwright runs the approved tests against your application URL and records PASS or FAIL for each.' },
+  { icon: UserCheck, title: 'Review and approve', text: 'Generated test cases start as Pending review. Open each one on the Test Cases page to edit, approve or reject it. Only approved test cases are executed.' },
+  { icon: PlayCircle, title: 'Execute in a real browser', text: 'On the Test Runs page, Playwright runs the approved test cases in Chromium against your application URL and records Passed, Failed, Blocked or Skipped for each, with logs and failure screenshots. Reports can be downloaded as PDF, Excel or CSV.' },
 ];
 
 const FAQ = [
@@ -46,8 +46,8 @@ const FAQ = [
     a: 'No. They are suggestions. Each one lists its sources, assumptions and a confidence score; low confidence or missing sources means the context did not clearly support it. Review, edit and approve only the ones that match your application.',
   },
   {
-    q: 'Which data is real and which is "Demo data"?',
-    a: 'Projects, repository details, documents and AI-generated test cases are real and saved on the server. Test runs, reports and the dashboard charts still show clearly labelled sample data until test execution is added.',
+    q: 'Where do the dashboard and report figures come from?',
+    a: 'Everything is read from the SQLite database: projects, test cases and their review status, and every result of every Playwright run. Review status (pending, approved, rejected) and execution results (passed, failed, blocked, skipped) are counted separately. The pass rate is passed divided by passed plus failed; blocked and skipped results never count as passed. Results recorded for test cases that were not approved are shown as not approved and were never executed.',
   },
   {
     q: 'Can I add a private repository?',

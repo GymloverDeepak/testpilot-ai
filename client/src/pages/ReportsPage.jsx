@@ -1,5 +1,6 @@
-import { useMemo, useState } from 'react';
-import { Download, FileSearch, FileText } from 'lucide-react';
+import { useCallback, useEffect, useMemo, useState } from 'react';
+import { Link, useSearchParams } from 'react-router-dom';
+import { AlertTriangle, Eye, FileSearch, FileText, RefreshCw } from 'lucide-react';
 
 import PageHeader from '../components/ui/PageHeader.jsx';
 import Card from '../components/ui/Card.jsx';
@@ -7,39 +8,113 @@ import DataTable from '../components/ui/DataTable.jsx';
 import SearchInput from '../components/ui/SearchInput.jsx';
 import EmptyState from '../components/ui/EmptyState.jsx';
 import Button from '../components/ui/Button.jsx';
-import DemoBadge, { DemoNotice } from '../components/ui/DemoBadge.jsx';
-import { demoReports } from '../data/demoData.js';
-import { formatDateTime, formatPercent } from '../utils/format.js';
+import FilterSelect from '../components/ui/FilterSelect.jsx';
+import LoadingState from '../components/ui/LoadingState.jsx';
+import StatusBadge from '../components/ui/StatusBadge.jsx';
+import ReportDownloads from '../components/testRuns/ReportDownloads.jsx';
+import { useProjects } from '../hooks/useProjects.js';
+import { listTestRuns } from '../services/testRun.service.js';
+import { getErrorMessage } from '../services/apiErrors.js';
+import { formatDateTime } from '../utils/format.js';
+import { executedPassRate, formatRunDuration, RESULT_BAR_COLORS } from '../utils/testRunMeta.js';
 
-const DOWNLOAD_DISABLED_REASON = 'PDF report generation is added in a later phase';
+const REFRESH_MS = 10000;
 
-/** Pass percentage as text plus a small bar. */
-function PassRate({ ratio }) {
-  const tone = ratio >= 0.95 ? 'bg-chart-pass' : ratio >= 0.85 ? 'bg-amber-400' : 'bg-chart-fail';
+/** Passed / failed / blocked / skipped counts with a small proportional bar. */
+function ResultCounts({ run }) {
+  const parts = [
+    ['PASSED', run.passed, 'text-emerald-300'],
+    ['FAILED', run.failed, 'text-rose-300'],
+    ['BLOCKED', run.blocked, 'text-orange-300'],
+    ['SKIPPED', run.skipped, 'text-slate-300'],
+  ];
   return (
-    <div className="flex items-center gap-3">
-      <span className="w-12 text-sm font-medium text-slate-100 tabular-nums">{formatPercent(ratio)}</span>
-      <span className="h-1.5 w-20 overflow-hidden rounded-full bg-navy-700" aria-hidden="true">
-        <span className={`block h-full rounded-full ${tone}`} style={{ width: `${ratio * 100}%` }} />
-      </span>
+    <div className="min-w-44">
+      <div className="flex flex-wrap gap-x-3 text-xs tabular-nums">
+        <span className="text-slate-300">Total {run.total}</span>
+        {parts.map(([s, n, tone]) => (
+          <span key={s} className={tone} title={s.toLowerCase()}>
+            {s.charAt(0)}
+            {s.slice(1).toLowerCase()} {n}
+          </span>
+        ))}
+      </div>
+      {run.total > 0 && (
+        <div className="mt-1.5 flex h-1.5 w-full gap-px overflow-hidden rounded-full bg-navy-700" aria-hidden="true">
+          {parts
+            .filter(([, n]) => n > 0)
+            .map(([s, n]) => (
+              <span key={s} className={RESULT_BAR_COLORS[s]} style={{ width: `${(n / run.total) * 100}%` }} />
+            ))}
+        </div>
+      )}
+      {run.notApprovedBlocked + run.notApprovedSkipped > 0 && (
+        <p className="mt-1 text-xs text-slate-500">
+          {run.notApprovedBlocked + run.notApprovedSkipped} not approved (recorded, never executed)
+        </p>
+      )}
     </div>
   );
 }
 
-export default function ReportsPage() {
-  const [query, setQuery] = useState('');
+function PassRate({ run }) {
+  const executed = run.passed + run.failed;
+  if (!executed) return <span className="text-sm text-slate-500" title="No test case passed or failed">—</span>;
+  return (
+    <span className="block text-sm whitespace-nowrap">
+      <span className="font-medium text-slate-100 tabular-nums">{executedPassRate(run)}%</span>
+      <span className="block text-xs text-slate-500">
+        {run.passed} of {executed} passed + failed
+      </span>
+    </span>
+  );
+}
 
+export default function ReportsPage() {
+  const { projects, loading: projectsLoading, error: projectsError } = useProjects();
+  const [searchParams, setSearchParams] = useSearchParams();
+  const projectId = searchParams.get('projectId') || '';
+  const [query, setQuery] = useState('');
+  const [state, setState] = useState({ loading: true, error: '', runs: [], projectId: null });
+  const [refreshKey, setRefreshKey] = useState(0);
+  const refresh = useCallback(() => setRefreshKey((k) => k + 1), []);
+
+  // Real runs from SQLite, filtered by project on the server. Never falls back to other data.
+  useEffect(() => {
+    let active = true;
+    setState((s) => (s.projectId === projectId ? { ...s, loading: true } : { loading: true, error: '', runs: [], projectId }));
+    listTestRuns(projectId || undefined)
+      .then((runs) => active && setState({ loading: false, error: '', runs, projectId }))
+      .catch((err) => active && setState((s) => ({ ...s, loading: false, error: getErrorMessage(err), runs: s.projectId === projectId ? s.runs : [], projectId })));
+    return () => {
+      active = false;
+    };
+  }, [projectId, refreshKey]);
+
+  useEffect(() => {
+    const timer = setInterval(() => document.visibilityState === 'visible' && refresh(), REFRESH_MS);
+    window.addEventListener('focus', refresh);
+    return () => {
+      clearInterval(timer);
+      window.removeEventListener('focus', refresh);
+    };
+  }, [refresh]);
+
+  const runs = state.projectId === projectId ? state.runs : [];
   const reports = useMemo(() => {
-    const q = query.trim().toLowerCase();
-    return demoReports.filter(
-      (r) => !q || r.id.toLowerCase().includes(q) || r.runId.toLowerCase().includes(q) || r.projectName.toLowerCase().includes(q)
+    const q = query.trim().toLowerCase().replace(/^run-/, '');
+    return runs.filter(
+      (r) => !q || String(r.id) === q || r.projectName?.toLowerCase().includes(q) || r.targetUrl.toLowerCase().includes(q)
     );
-  }, [query]);
+  }, [runs, query]);
+
+  const projectOptions = useMemo(() => projects.map((p) => ({ value: String(p.id), label: `#${p.id} – ${p.name}` })), [projects]);
+  const selectedName = projects.find((p) => String(p.id) === projectId)?.name;
 
   const columns = [
     {
       key: 'id',
-      header: 'Report',
+      header: 'Run',
       primary: true,
       render: (r) => (
         <span className="flex items-center gap-3">
@@ -47,80 +122,144 @@ export default function ReportsPage() {
             <FileText size={17} aria-hidden="true" />
           </span>
           <span>
-            <span className="block font-medium whitespace-nowrap text-slate-100">{r.id}</span>
-            <span className="block text-xs text-slate-500">From {r.runId}</span>
+            <Link to={`/test-runs/${r.id}`} className="block font-medium whitespace-nowrap text-slate-100 hover:text-primary-300">
+              RUN-{r.id}
+            </Link>
+            <StatusBadge status={`run-${r.status}`} />
           </span>
         </span>
       ),
     },
-    { key: 'projectName', header: 'Project', className: 'whitespace-nowrap' },
-    { key: 'executedAt', header: 'Execution date', className: 'whitespace-nowrap', render: (r) => formatDateTime(r.executedAt) },
-    { key: 'passRate', header: 'Pass percentage', render: (r) => <PassRate ratio={r.passRate} /> },
-    { key: 'total', header: 'Total tests', align: 'right', className: 'tabular-nums' },
     {
-      key: 'download',
-      header: '',
-      align: 'right',
+      key: 'projectName',
+      header: 'Project / target',
       render: (r) => (
-        // Wrapper carries the tooltip, because disabled buttons do not show one.
-        <span title={DOWNLOAD_DISABLED_REASON} className="inline-block">
-          <Button variant="secondary" size="sm" icon={Download} disabled aria-label={`Download ${r.id} (${DOWNLOAD_DISABLED_REASON})`}>
-            Download
-          </Button>
+        <span className="block max-w-64">
+          <span className="block truncate text-slate-200">
+            #{r.projectId} {r.projectName}
+          </span>
+          <span className="block truncate text-xs text-slate-500" title={r.targetUrl}>
+            {r.targetUrl}
+          </span>
         </span>
       ),
     },
+    {
+      key: 'startedAt',
+      header: 'Executed',
+      className: 'whitespace-nowrap',
+      render: (r) => (
+        <span className="block text-sm">
+          <span className="block text-slate-200">{formatDateTime(new Date(r.startedAt))}</span>
+          <span className="block text-xs text-slate-500">Duration {formatRunDuration(r)}</span>
+        </span>
+      ),
+    },
+    { key: 'results', header: 'Results', render: (r) => <ResultCounts run={r} /> },
+    { key: 'passRate', header: 'Pass rate', render: (r) => <PassRate run={r} /> },
+    {
+      key: 'actions',
+      header: '',
+      align: 'right',
+      render: (r) => (
+        <div className="flex flex-col items-end gap-2">
+          <Button as={Link} to={`/test-runs/${r.id}`} variant="secondary" size="sm" icon={Eye}>
+            View details
+          </Button>
+          <ReportDownloads runId={r.id} disabled={r.status === 'running'} className="justify-end" />
+        </div>
+      ),
+    },
   ];
+
+  let emptyState;
+  if (state.error) {
+    emptyState = (
+      <EmptyState
+        icon={AlertTriangle}
+        title="Reports could not be loaded"
+        description={state.error}
+        action={
+          <Button variant="secondary" icon={RefreshCw} onClick={refresh}>
+            Try again
+          </Button>
+        }
+      />
+    );
+  } else if (query) {
+    emptyState = (
+      <EmptyState
+        icon={FileSearch}
+        title="No matching reports"
+        description="Try a different search term."
+        action={
+          <Button variant="secondary" onClick={() => setQuery('')}>
+            Clear search
+          </Button>
+        }
+      />
+    );
+  } else {
+    emptyState = (
+      <EmptyState
+        icon={FileSearch}
+        title={projectId ? `No test runs for ${selectedName || `project #${projectId}`} yet` : 'No test runs yet'}
+        description="A report is available for every test run. Run approved test cases on the Test Runs page."
+        action={
+          <Button as={Link} to={projectId ? `/test-runs?projectId=${projectId}` : '/test-runs'} variant="secondary">
+            Go to Test Runs
+          </Button>
+        }
+      />
+    );
+  }
 
   return (
     <div className="space-y-6">
       <PageHeader
         title="Reports"
-        badge={<DemoBadge />}
-        description="Summaries of completed test runs. Downloadable PDF reports will be available here."
+        description="Execution reports of real Playwright test runs, read from the database. Open a run for expected vs actual results, reasons, logs and screenshots, or download it as PDF, Excel or CSV."
       />
 
-      <DemoNotice>
-        These report entries summarize sample test runs. No report files exist yet, so downloads are disabled until
-        report generation is implemented.
-      </DemoNotice>
+      {projectsError && (
+        <p role="alert" className="flex items-start gap-2 rounded-xl border border-rose-400/20 bg-rose-500/5 px-4 py-3 text-sm text-rose-200">
+          <AlertTriangle size={16} className="mt-0.5 shrink-0" aria-hidden="true" /> Could not load the project list: {projectsError}
+        </p>
+      )}
+      {state.error && runs.length > 0 && (
+        <p role="alert" className="flex items-start gap-2 rounded-xl border border-rose-400/20 bg-rose-500/5 px-4 py-3 text-sm text-rose-200">
+          <AlertTriangle size={16} className="mt-0.5 shrink-0" aria-hidden="true" /> Could not refresh the reports: {state.error}. The list below is from the last successful load.
+        </p>
+      )}
 
       <Card>
-        <div className="flex flex-col gap-3 p-5 sm:flex-row sm:items-center sm:justify-between">
-          <SearchInput
-            value={query}
-            onChange={setQuery}
-            placeholder="Search by report, run or project..."
-            className="sm:max-w-sm sm:flex-1"
-          />
-          <span className="text-sm text-slate-400" aria-live="polite">
-            {reports.length} {reports.length === 1 ? 'report' : 'reports'}
-          </span>
+        <div className="flex flex-col gap-3 p-5 lg:flex-row lg:items-center lg:justify-between">
+          <div className="flex flex-col gap-3 sm:flex-row sm:items-center">
+            <FilterSelect
+              label="Project"
+              value={projectId}
+              onChange={(value) => setSearchParams(value ? { projectId: value } : {})}
+              options={projectOptions}
+              allLabel={projectsLoading ? 'Loading projects...' : 'All projects'}
+              className="sm:w-72"
+            />
+            <SearchInput value={query} onChange={setQuery} placeholder="Search by run ID, project or URL..." className="sm:w-72" />
+          </div>
+          <div className="flex items-center gap-3">
+            <span className="text-sm text-slate-400" aria-live="polite">
+              {state.loading && !runs.length ? 'Loading...' : `${reports.length} ${reports.length === 1 ? 'report' : 'reports'}`}
+            </span>
+            <Button variant="secondary" size="sm" icon={RefreshCw} onClick={refresh} disabled={state.loading}>
+              Refresh
+            </Button>
+          </div>
         </div>
         <div className="border-t border-navy-700/70">
-          <DataTable
-            columns={columns}
-            data={reports}
-            caption="Test reports"
-            emptyState={
-              <EmptyState
-                icon={FileSearch}
-                title={query ? 'No matching reports' : 'No reports yet'}
-                description={
-                  query
-                    ? 'Try a different search term.'
-                    : 'A report is created for every completed test run.'
-                }
-                action={
-                  query && (
-                    <Button variant="secondary" onClick={() => setQuery('')}>
-                      Clear search
-                    </Button>
-                  )
-                }
-              />
-            }
-          />
+          {state.loading && !runs.length && !state.error ? (
+            <LoadingState label="Loading reports..." className="py-12" />
+          ) : (
+            <DataTable columns={columns} data={reports} caption="Test run reports" emptyState={emptyState} resetKey={projectId} />
+          )}
         </div>
       </Card>
     </div>

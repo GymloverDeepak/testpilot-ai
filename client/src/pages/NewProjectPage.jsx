@@ -283,7 +283,7 @@ export default function NewProjectPage() {
                     label="Application URL"
                     required
                     error={errors.applicationUrl}
-                    hint="Public URL of the running app. Saved now; visited in a later phase."
+                    hint="Public URL of the running app. Approved test cases run against it."
                   >
                     <input
                       {...fieldProps('applicationUrl')}

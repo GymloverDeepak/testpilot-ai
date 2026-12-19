@@ -1,5 +1,5 @@
 // Test case priority label with a leading dot. Accepts the API values (HIGH,
-// MEDIUM, LOW) and the demo values used by sample test runs.
+// MEDIUM, LOW); CRITICAL is accepted too.
 const PRIORITIES = {
   CRITICAL: ['Critical', 'text-rose-300 bg-rose-400'],
   HIGH: ['High', 'text-orange-300 bg-orange-400'],

@@ -66,6 +66,14 @@ const SITE_BROKEN = `<!doctype html><html><head><title>Broken</title></head><bod
 <p>${'This page has problems that generic checks must report. '.repeat(3)}</p>
 <img src="/missing.png" alt="missing"><div style="width:3000px;height:20px"></div>
 <script>throw new Error('boom from the page');</script></body></html>`;
+const SITE_LOGIN = (captcha) => `<!doctype html><html><head><title>Login</title></head><body><h1>Login</h1>
+<form onsubmit="event.preventDefault(); document.getElementById('err').textContent = 'Invalid email or password';">
+<input type="email" placeholder="Enter Email" style="display:block;width:200px"><input type="password" placeholder="Enter Password" style="display:block;width:200px">
+${captcha ? '<label>Solve CAPTCHA: 4 + 8 = ?</label><input type="number" placeholder="Enter CAPTCHA answer">' : ''}
+<button type="submit">Login</button><p id="err" role="alert"></p></form></body></html>`;
+const SITE_PRIVATE = '<!doctype html><html><head><title>App</title></head><body><script>location.replace("/login")</script></body></html>';
+const SITE_NUMBER = `<!doctype html><html><head><title>Calc</title></head><body><h1>Calculator</h1><p>${'Enter your weight to calculate things. '.repeat(3)}</p>
+<input type="number" min="0" aria-label="Weight"></body></html>`;
 // 1x1 transparent PNG
 const PNG = Buffer.from('iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAQAAAC1HAwCAAAAC0lEQVR42mNkYAAAAAYAAjCB0C8AAAAASUVORK5CYII=', 'base64');
 
@@ -79,6 +87,10 @@ function startSite() {
       if (req.url === '/') return send(200, 'text/html; charset=utf-8', SITE_HOME);
       if (req.url === '/settings') return send(200, 'text/html; charset=utf-8', SITE_SETTINGS);
       if (req.url === '/broken') return send(200, 'text/html; charset=utf-8', SITE_BROKEN);
+      if (req.url === '/login') return send(200, 'text/html; charset=utf-8', SITE_LOGIN(false));
+      if (req.url === '/captcha-login') return send(200, 'text/html; charset=utf-8', SITE_LOGIN(true));
+      if (req.url === '/app') return send(200, 'text/html; charset=utf-8', SITE_PRIVATE);
+      if (req.url === '/calc') return send(200, 'text/html; charset=utf-8', SITE_NUMBER);
       if (req.url === '/logo.png') return send(200, 'image/png', PNG);
       return send(404, 'text/plain', 'not found');
     });
@@ -173,7 +185,7 @@ function seedProject(applicationUrl) {
   );
 }
 
-function seedTestCase(projectId, title, reviewStatus = 'APPROVED', { expected = 'It works.' } = {}) {
+function seedTestCase(projectId, title, reviewStatus = 'APPROVED', { expected = 'It works.', module = 'Fixture', testData = '', steps = ['Open the page.'] } = {}) {
   const t = now();
   return Number(
     getDb()
@@ -181,9 +193,9 @@ function seedTestCase(projectId, title, reviewStatus = 'APPROVED', { expected = 
         `INSERT INTO test_cases (project_id, title, module, description, category, priority, preconditions, test_steps_json,
                                  test_data, expected_result, source_references_json, assumptions_json, confidence, review_status,
                                  created_at, updated_at)
-         VALUES (?, ?, 'Fixture', 'Description.', 'FUNCTIONAL', 'HIGH', '', '["Open the page."]', '', ?, '[]', '[]', 0.9, ?, ?, ?)`
+         VALUES (?, ?, ?, 'Description.', 'FUNCTIONAL', 'HIGH', '', ?, ?, ?, '[]', '[]', 0.9, ?, ?, ?)`
       )
-      .run(projectId, title, expected, reviewStatus, t, t).lastInsertRowid
+      .run(projectId, title, module, JSON.stringify(steps), testData, expected, reviewStatus, t, t).lastInsertRowid
   );
 }
 
@@ -327,8 +339,17 @@ describe('execution plan and safety checks', () => {
     const by = Object.fromEntries(plan.items.map((i) => [i.testCaseId, i]));
     assert.equal(by[home].scenarioId, 'website-health');
     assert.equal(by[nav].scenarioId, 'website-navigation');
-    assert.equal(by[bmi].action, 'block');
-    assert.match(by[bmi].reason, /needs automation written for this application/);
+    // No scenario checks a BMI calculation: the fallback looks for the feature and reports what it saw (never passes).
+    assert.equal(by[bmi].action, 'run');
+    assert.equal(by[bmi].scenarioId, 'website-feature-presence');
+    const boundary = seedTestCase(publicSite, 'Verify error boundary handles runtime errors gracefully', 'APPROVED', { module: 'ErrorBoundary' });
+    const validLogin = seedTestCase(publicSite, 'Verify successful login with valid credentials', 'APPROVED', { module: 'Login' });
+    const plan2 = (await api(baseUrl, 'GET', `/projects/${publicSite}/test-runs/plan`)).body.data;
+    const by2 = Object.fromEntries(plan2.items.map((i) => [i.testCaseId, i]));
+    assert.equal(by2[boundary].action, 'block');
+    assert.match(by2[boundary].reason, /changing the application code/);
+    assert.equal(by2[validLogin].action, 'block');
+    assert.match(by2[validLogin].reason, /stores no passwords/);
 
     // A host that does not resolve is refused before any browser starts.
     const gone = seedProject('https://does-not-exist.invalid/');
@@ -656,8 +677,56 @@ describe('generic website checks in Chromium', () => {
     assert.match(by[partial].reason, /StatCard/);
     assert.ok(by[partial].checks.some((c) => c.label === 'Navigation links are visible' && c.status === 'passed'));
     assert.equal(by[bmi].status, 'BLOCKED');
-    assert.equal(by[bmi].actualResult, 'Not executed.');
+    assert.equal(by[bmi].scenarioId, 'website-feature-presence');
+    assert.match(by[bmi].reason, /does not show "Fixture" anywhere/);
     assert.deepEqual([done.passed, done.failed, done.blocked], [1, 0, 3]);
+  });
+
+  test('sign-in form, invalid credentials, protected route and number field are really checked', async () => {
+    const pid = seedProject(`${siteOrigin}/login`);
+    const form = seedTestCase(pid, 'Verify Login page renders correctly with username and password fields', 'APPROVED', {
+      module: 'Login',
+      expected: 'Username field, password field, and login button are visible and properly aligned',
+    });
+    const bad = seedTestCase(pid, 'Verify error handling on login with invalid credentials', 'APPROVED', {
+      module: 'Login',
+      expected: 'An appropriate error message is displayed and access is denied',
+      testData: 'Username: wrong_user; Password: wrong_password',
+    });
+    const priv = seedTestCase(pid, 'Verify access restriction to private routes without authentication', 'APPROVED', {
+      module: 'PrivateRoute',
+      expected: 'User is redirected to the login page',
+      steps: ['Open /app directly in the browser address bar'],
+    });
+    const behind = seedTestCase(pid, 'Verify Tax Receipt Form renders input fields', 'APPROVED', { module: 'TaxReceiptForm', expected: 'Fields are visible.' });
+    const done = await waitForRun((await api(baseUrl, 'POST', `/projects/${pid}/test-runs`, { json: {} })).body.data.id);
+    const by = Object.fromEntries(done.results.map((x) => [x.testCaseId, x]));
+    assert.equal(by[form].status, 'PASSED', JSON.stringify(by[form].checks));
+    assert.ok(by[form].checks.some((c) => /aligned/.test(c.label) && c.status === 'passed'));
+    assert.equal(by[bad].status, 'PASSED', JSON.stringify(by[bad].checks));
+    assert.match(by[bad].actualResult, /Invalid email or password/);
+    assert.equal(by[priv].status, 'PASSED', JSON.stringify(by[priv].checks));
+    assert.match(by[priv].actualResult, /\/login/);
+    assert.equal(by[behind].status, 'BLOCKED');
+    assert.match(by[behind].reason, /Not reachable without signing in/);
+
+    // A CAPTCHA is never solved: the sign-in attempt is not made.
+    const cp = seedProject(`${siteOrigin}/captcha-login`);
+    const cbad = seedTestCase(cp, 'Verify error handling on login with invalid credentials', 'APPROVED', { module: 'Login' });
+    const cdone = await waitForRun((await api(baseUrl, 'POST', `/projects/${cp}/test-runs`, { json: {} })).body.data.id);
+    const cr = cdone.results.find((x) => x.testCaseId === cbad);
+    assert.equal(cr.status, 'BLOCKED');
+    assert.match(cr.reason, /requires a CAPTCHA/);
+
+    // Number field: -50 is typed (not submitted) and rejected by min="0".
+    const np = seedProject(`${siteOrigin}/calc`);
+    const num = seedTestCase(np, 'Verify form validation for number fields with negative values', 'APPROVED', { module: 'NumberField', testData: 'Input: -50' });
+    const missing = seedTestCase(np, 'Verify Water tracker logs intake correctly', 'APPROVED', { module: 'WaterTracker' });
+    const ndone = await waitForRun((await api(baseUrl, 'POST', `/projects/${np}/test-runs`, { json: {} })).body.data.id);
+    const nby = Object.fromEntries(ndone.results.map((x) => [x.testCaseId, x]));
+    assert.equal(nby[num].status, 'PASSED', JSON.stringify(nby[num].checks));
+    assert.equal(nby[missing].status, 'BLOCKED');
+    assert.match(nby[missing].reason, /does not show "Water Tracker"/);
   });
 
   test('a broken page fails with the observed problems and a screenshot', async () => {
@@ -674,6 +743,75 @@ describe('generic website checks in Chromium', () => {
     assert.ok(failed.includes('No horizontal overflow at desktop width (1280 px)'), failed.join());
     assert.match(r.errorDetails, /boom from the page/);
     assert.equal(r.hasScreenshot, true);
+  });
+});
+
+describe('dashboard statistics (GET /api/dashboard)', () => {
+  test('numbers match SQL over the stored records; projects are filtered without leaking', async () => {
+    const seeded = seedProject(`${siteOrigin}/`);
+    seedTestCase(seeded, 'Verify landing page loads correctly');
+    await waitForRun((await api(baseUrl, 'POST', `/projects/${seeded}/test-runs`, { json: {} })).body.data.id);
+    const db = getDb();
+    const all = (await api(baseUrl, 'GET', '/dashboard')).body.data;
+    const count = (sql, ...a) => db.prepare(sql).get(...a).n;
+    assert.equal(all.projects.total, count('SELECT COUNT(*) AS n FROM projects'));
+    assert.equal(all.review.total, count('SELECT COUNT(*) AS n FROM test_cases'));
+    assert.equal(all.review.APPROVED, count("SELECT COUNT(*) AS n FROM test_cases WHERE review_status = 'APPROVED'"));
+    assert.equal(all.review.PENDING, count("SELECT COUNT(*) AS n FROM test_cases WHERE review_status = 'PENDING'"));
+    assert.equal(all.runs.total, count('SELECT COUNT(*) AS n FROM test_runs'));
+    for (const s of ['PASSED', 'FAILED', 'BLOCKED', 'SKIPPED']) {
+      assert.equal(all.results[s], count('SELECT COUNT(*) AS n FROM test_run_results WHERE status = ?', s), s);
+    }
+    assert.equal(all.results.passRateDenominator, all.results.PASSED + all.results.FAILED);
+    // Per-project lists add up to the totals (no double counting).
+    const sum = (k) => all.projects.list.reduce((t, p) => t + p[k], 0);
+    assert.equal(sum('testCases'), all.review.total);
+    assert.equal(sum('runs'), all.runs.total);
+    assert.equal(sum('passed') + sum('failed') + sum('blocked') + sum('skipped'), all.results.PASSED + all.results.FAILED + all.results.BLOCKED + all.results.SKIPPED);
+
+    // One project only: everything belongs to it.
+    const pid = all.projects.list.find((p) => p.runs > 0).id;
+    const one = (await api(baseUrl, 'GET', `/dashboard?projectId=${pid}`)).body.data;
+    assert.equal(one.projects.total, 1);
+    assert.equal(one.review.total, count('SELECT COUNT(*) AS n FROM test_cases WHERE project_id = ?', pid));
+    assert.equal(one.runs.total, count('SELECT COUNT(*) AS n FROM test_runs WHERE project_id = ?', pid));
+    assert.ok(one.history.every((r) => r.projectId === pid));
+    assert.ok(one.activity.every((e) => e.projectId === pid));
+    assert.equal(one.results.PASSED, count("SELECT COUNT(*) AS n FROM test_run_results x JOIN test_runs r ON r.id = x.run_id WHERE r.project_id = ? AND x.status = 'PASSED'", pid));
+    assert.ok(one.activity.some((e) => e.type === 'run-completed'));
+
+    // Report downloads are logged as real activity.
+    const runId = one.history.at(-1).id;
+    assert.equal((await api(baseUrl, 'GET', `/test-runs/${runId}/report?format=csv`)).status, 200);
+    const after = (await api(baseUrl, 'GET', `/dashboard?projectId=${pid}`)).body.data;
+    assert.ok(after.activity.some((e) => e.type === 'report-generated' && e.runId === runId && e.detail.split(',').includes('csv')));
+
+    assert.equal((await api(baseUrl, 'GET', '/dashboard?projectId=999999')).status, 404);
+    assert.equal((await api(baseUrl, 'GET', '/dashboard?projectId=abc')).status, 400);
+  });
+
+  test('not-approved recordings are reported separately in runs', async () => {
+    const pid = seedProject(`${siteOrigin}/`);
+    seedTestCase(pid, 'Verify landing page loads correctly');
+    seedTestCase(pid, 'Verify BMI calculation result', 'PENDING');
+    const done = await waitForRun((await api(baseUrl, 'POST', `/projects/${pid}/test-runs`, { json: { includeNotApproved: true } })).body.data.id);
+    const listed = (await api(baseUrl, 'GET', `/test-runs?projectId=${pid}`)).body.data[0];
+    assert.equal(listed.id, done.id);
+    assert.equal(listed.notApprovedBlocked + listed.notApprovedSkipped, 1);
+    assert.equal(done.results.filter((r) => r.notApproved).length, 1);
+    const dash = (await api(baseUrl, 'GET', `/dashboard?projectId=${pid}`)).body.data;
+    assert.equal(dash.results.notApproved, 1);
+    assert.equal(dash.latest.testCasesWithResult, 1, 'the pending test case has no execution result');
+    assert.equal(dash.latest.neverExecuted, 1);
+
+    // A review action is visible on the next request (no caching): counts and activity change.
+    const pendingId = done.results.find((r) => r.notApproved).testCaseId;
+    const approve = await api(baseUrl, 'POST', `/test-cases/${pendingId}/approve`, { json: { projectId: pid } });
+    assert.equal(approve.status, 200, JSON.stringify(approve.body));
+    const after = (await api(baseUrl, 'GET', `/dashboard?projectId=${pid}`)).body.data;
+    assert.equal(after.review.PENDING, dash.review.PENDING - 1);
+    assert.equal(after.review.APPROVED, dash.review.APPROVED + 1);
+    assert.ok(after.activity.some((e) => e.type === 'test-cases-approved'));
   });
 });
 

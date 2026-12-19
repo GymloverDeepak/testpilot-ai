@@ -9,6 +9,11 @@ const parseJson = (value, fallback) => {
   }
 };
 
+/** True for a result recorded for a test case that was not approved (it was never executed). */
+export const isNotApprovedReason = (reason) =>
+  typeof reason === 'string' &&
+  (/Not executed \(review status: [a-z ]+\)\.$/.test(reason) || /^Not executed: the test case is (pending review|rejected)/.test(reason));
+
 /** API shape of a run (camelCase). */
 const toRun = (row) => ({
   id: row.id,
@@ -24,6 +29,9 @@ const toRun = (row) => ({
   blocked: row.blocked,
   skipped: row.skipped,
   completedCount: row.passed + row.failed + row.blocked + row.skipped,
+  // Parts of `blocked` / `skipped` that are test cases recorded without approval (never executed).
+  notApprovedBlocked: row.not_approved_blocked ?? 0,
+  notApprovedSkipped: row.not_approved_skipped ?? 0,
   settings: parseJson(row.settings_json, {}),
   errorMessage: row.error_message,
   cancelRequested: Boolean(row.cancel_requested),
@@ -46,6 +54,7 @@ const toResult = (row, { withLogs = false } = {}) => ({
   scenarioTitle: row.scenario_title,
   actualResult: row.actual_result,
   reason: row.reason,
+  notApproved: isNotApprovedReason(row.reason),
   errorDetails: row.error_details,
   checks: parseJson(row.checks_json, []),
   ...(withLogs ? { logs: parseJson(row.logs_json, []) } : {}),
@@ -56,7 +65,15 @@ const toResult = (row, { withLogs = false } = {}) => ({
   durationMs: row.duration_ms,
 });
 
-const RUN_SELECT = `SELECT r.*, p.name AS project_name FROM test_runs r JOIN projects p ON p.id = r.project_id`;
+// Results recorded for test cases that were not approved when the run started (never executed).
+// They are recognised by the reason text written by planNotApproved() in testRun.service.js.
+export const NOT_APPROVED_REASON_SQL = `(x.reason LIKE '%Not executed (review status: %'
+  OR x.reason LIKE 'Not executed: the test case is pending review%' OR x.reason LIKE 'Not executed: the test case is rejected%')`;
+
+const RUN_SELECT = `SELECT r.*, p.name AS project_name,
+  (SELECT COUNT(*) FROM test_run_results x WHERE x.run_id = r.id AND x.status = 'BLOCKED' AND ${NOT_APPROVED_REASON_SQL}) AS not_approved_blocked,
+  (SELECT COUNT(*) FROM test_run_results x WHERE x.run_id = r.id AND x.status = 'SKIPPED' AND ${NOT_APPROVED_REASON_SQL}) AS not_approved_skipped
+  FROM test_runs r JOIN projects p ON p.id = r.project_id`;
 
 export function hasRunningRun() {
   return Boolean(getDb().prepare("SELECT 1 FROM test_runs WHERE status = 'running' LIMIT 1").get());
