@@ -2,7 +2,8 @@ import { Router } from 'express';
 
 import validate from '../middleware/validate.js';
 import { uploadDocumentFiles } from '../middleware/upload.js';
-import { createProjectBody, documentParams, projectIdParams } from '../validators/project.schemas.js';
+import { authenticationInput, createProjectBody, documentParams, projectIdParams } from '../validators/project.schemas.js';
+import ApiError from '../utils/ApiError.js';
 import * as projects from '../controllers/project.controller.js';
 import * as documents from '../controllers/document.controller.js';
 import * as testRuns from '../controllers/testRun.controller.js';
@@ -17,6 +18,19 @@ router.get('/', projects.listProjects);
 router.post('/', validate({ body: createProjectBody }), projects.createProject);
 router.get('/:id', validate({ params: projectIdParams }), projects.getProject);
 router.delete('/:id', validate({ params: projectIdParams }), projects.deleteProject);
+
+// Optional login settings ("With Authentication"). Changes must be JSON requests: HTML forms
+// cannot send them, and cross-site scripts are stopped by CORS preflight (only CLIENT_URL is allowed).
+const requireJson = (req, res, next) =>
+  req.is('application/json') ? next() : next(new ApiError(415, 'Send authentication settings as JSON.', { code: 'JSON_REQUIRED' }));
+router.get('/:id/authentication', validate({ params: projectIdParams }), projects.getAuthentication);
+router.put(
+  '/:id/authentication',
+  requireJson,
+  validate({ params: projectIdParams, body: authenticationInput }),
+  projects.updateAuthentication
+);
+router.delete('/:id/authentication', validate({ params: projectIdParams }), projects.deleteAuthentication);
 
 // Documentation (multipart field "files", up to 5 files of 10 MB)
 router.get('/:id/documents', validate({ params: projectIdParams }), documents.listDocuments);

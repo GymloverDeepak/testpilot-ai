@@ -27,6 +27,25 @@ const applicationUrl = requiredText('Application URL', { max: 2048 }).superRefin
   if (problem) ctx.addIssue({ code: 'custom', message: problem });
 });
 
+// Optional "With Authentication" settings. Detailed checks (same origin as the application
+// URL, required fields) are in services/projectAuth.service.js. Unknown keys are rejected.
+const optionalLine = (label, max) =>
+  z.string({ error: `${label} must be text.` }).max(max, `${label} must be ${max} characters or fewer.`).nullish();
+
+export const authenticationInput = z.strictObject(
+  {
+    enabled: z.boolean({ error: 'authentication.enabled must be true or false.' }),
+    loginUrl: optionalLine('Login URL', 2048),
+    username: optionalLine('User ID', 256),
+    password: optionalLine('Password', 512),
+    usernameSelector: optionalLine('Username field selector', 300),
+    passwordSelector: optionalLine('Password field selector', 300),
+    submitSelector: optionalLine('Login button selector', 300),
+    successCheck: optionalLine('Successful login check', 2048),
+  },
+  { error: 'Authentication settings must be a JSON object.' }
+);
+
 export const createProjectBody = z.object(
   {
     name: requiredText('Project name', { min: 3, max: 80 }),
@@ -38,6 +57,7 @@ export const createProjectBody = z.object(
       .max(500, 'Description must be 500 characters or fewer.')
       .nullish()
       .transform((value) => value || null),
+    authentication: authenticationInput.optional(),
   },
   { error: 'Request body must be a JSON object.' }
 );

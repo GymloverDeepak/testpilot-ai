@@ -13,6 +13,7 @@
 // typed into a number or search field without submitting anything. They never
 // download files or click other buttons. The runner blocks every other origin.
 import { checkApplicationUrlSyntax } from '../../utils/networkSafety.js';
+import { openLoginForm, pageLines, signedInIndicator, successPath, verifiedErrorMessage, watchNavigations } from '../authLogin.js';
 
 const MOBILE = { width: 390, height: 844 };
 
@@ -273,6 +274,16 @@ const BAD_CREDENTIALS = /\b(invalid|wrong|incorrect|bad)\b/i;
 
 /** Opens the site and returns the sign-in form, following a same-origin "Log in" link if needed. */
 async function openSignIn(page, t) {
+  if (t.auth?.loginUrl) {
+    // "With Authentication": the configured login page (its HTTP status is checked; a page that
+    // fails to load falls back to the form on the application URL, see openLoginForm).
+    const opened = await openLoginForm(page, t.auth, { log: (level, message) => (level === 'warn' ? t.warn(message) : t.step(message)), fallbackUrl: t.targetUrl });
+    if (!opened.ok) {
+      t.signInProblem = opened.message;
+      return null;
+    }
+    return findSignInForm(page);
+  }
   await openSite(page, t);
   let form = await findSignInForm(page);
   if (!form) {
@@ -288,19 +299,143 @@ async function openSignIn(page, t) {
   return form;
 }
 
+/**
+ * "With Authentication" only: wrong-password test on the configured login form. The result rests
+ * on assertions that were actually made:
+ *  - PASSED: access was denied AND a new error message was verified on the page;
+ *  - FAILED: the invalid credentials were accepted (signed-in page with a log-out control);
+ *  - BLOCKED: login page or server error (HTTP 5xx before/after submitting), CAPTCHA, no form, or
+ *    access denied but no error message could be identified (a missing message alone never FAILS).
+ * A user ID that does not exist is used, so the real test account cannot be locked out.
+ */
+async function invalidSignInWithConfiguredLogin(page, t) {
+  const label = 'Invalid credentials are refused';
+  const form = await openSignIn(page, t);
+  if (!form) {
+    t.unverifiable(label, t.signInProblem || `No sign-in form on ${page.url()}.`);
+    return;
+  }
+  if (form.captcha) {
+    t.unverifiable(label, `The sign-in form requires a CAPTCHA (${form.captcha}). TestPilot does not solve CAPTCHAs, so no sign-in attempt was submitted.`);
+    return;
+  }
+  const userField = t.auth.usernameSelector ? page.locator(t.auth.usernameSelector).first() : form.user;
+  const passwordField = t.auth.passwordSelector ? page.locator(t.auth.passwordSelector).first() : form.password;
+  const submit = t.auth.submitSelector ? page.locator(t.auth.submitSelector).first() : form.submit;
+  if (!userField || !(await userField.count()) || !(await passwordField.count())) {
+    t.unverifiable(label, 'The sign-in form has no recognisable user ID field; set the username field selector in Authentication Setup.');
+    return;
+  }
+  const data = credentialsFromData(t.testData);
+  const usable = (value) => value && !/configured|test account/i.test(value);
+  const isEmail = (await userField.getAttribute('type')) === 'email';
+  const username = isEmail ? 'testpilot.invalid@example.invalid' : 'testpilot_invalid_user';
+  const password = usable(data.password) ? data.password : 'testpilot-invalid-password';
+  t.note('A user ID that does not exist is used with a wrong password, so the real test account cannot be locked out.');
+  const linesBefore = await pageLines(page);
+  const navigations = watchNavigations(page);
+  t.step(`Enter invalid credentials (user "${username}") and submit once`);
+  try {
+    await userField.fill(username);
+    await passwordField.fill(password);
+    if (submit && (await submit.count())) await submit.click();
+    else await passwordField.press('Enter');
+    await page.waitForLoadState('load', { timeout: 10000 }).catch(() => {});
+    await page.waitForLoadState('networkidle', { timeout: 3000 }).catch(() => {});
+    await page.waitForTimeout(1000);
+  } finally {
+    navigations.stop();
+  }
+  if (navigations.seen.length) t.step(`After submitting: ${navigations.seen.map((n) => `${n.method} ${n.path} -> HTTP ${n.status}`).join(', ')}`);
+  const serverError = navigations.serverError();
+  if (serverError) {
+    t.unverifiable(label, `The server returned HTTP ${serverError.status} after submitting (${serverError.method} ${serverError.path}); the response is a server error, not a verified rejection.`);
+    return;
+  }
+  const still = await findSignInForm(page);
+  const signedIn = !still && (await signedInIndicator(page));
+  const message = await verifiedErrorMessage(page, linesBefore);
+  if (signedIn) {
+    t.check('Access is denied', false, `Signed in with invalid credentials: ${page.url()} shows a log-out control.`);
+  } else if (still) {
+    t.check('Access is denied (the sign-in form is still shown)', true, `Still on the sign-in form (${page.url()}).`);
+  } else {
+    t.unverifiable('Access is denied', `The sign-in form disappeared but no signed-in page was detected (now on ${page.url()}).`);
+  }
+  if (message) t.check('An error message is shown', true, `Message: "${message.slice(0, 120)}".`);
+  else if (!signedIn) t.unverifiable('An error message is shown', 'No new error message could be identified on the page after submitting; check the message manually.');
+}
+
 const box = async (locator) => (locator ? locator.boundingBox() : null);
 const overlaps = (a, b) => a && b && a.x < b.x + b.width && b.x < a.x + a.width && a.y < b.y + b.height && b.y < a.y + a.height;
 
+// Scenarios available only in "With Authentication" mode (requiresAuth). They never see the
+// credentials: t.signIn() types them, and every message is redacted by the runner.
+const SIGNED_OUT_WORDS = /\b(without (log ?in|login|authentication|signing in)|unauthenticated|unauthori[sz]ed|guests?|signed[- ]out|logged[- ]out|not (logged|signed) in|anonymous)\b/i;
+const VALID_SIGN_IN = /\bvalid credentials|\bsuccessful(ly)? (log ?in|sign ?in)|\b(log ?in|sign ?in) successfully|\b(log ?in|sign ?in) with (the )?(configured|correct|registered|test) (account|user|credentials)/i;
+
+/** Same-origin paths named in a test case's data or steps, e.g. "/dashboard". */
+function namedPaths(t) {
+  const text = `${t.testData}\n${(t.testCase.testSteps || []).join('\n')}`;
+  return [...new Set([...text.matchAll(/(?:^|[\s"'(])(\/[a-z0-9][\w\-/]*)/gi)].map((m) => m[1]))].slice(0, 3);
+}
+
+const authenticatedScenarios = [
+  {
+    id: 'website-valid-sign-in',
+    title: 'Sign-in with the configured account succeeds',
+    verifies: 'Opens the configured login page, enters the configured user ID and password (never logged), submits and verifies the successful login check (or that the login form is gone).',
+    requiresAuth: true,
+    session: 'own',
+    matches: (tc) => VALID_SIGN_IN.test(tc.title || '') && !BAD_CREDENTIALS.test(tc.title || ''),
+    async run(page, t) {
+      const result = await t.signIn(page);
+      const label = 'Sign-in with the configured account succeeds';
+      if (result.ok) t.check(label, true, `Signed in; now on ${page.url()}.`);
+      else if (result.kind === 'rejected' || result.kind === 'failed') t.check(label, false, result.message);
+      else t.unverifiable(label, result.message);
+      if (result.ok && t.expects(/log ?out|sign ?out/i)) {
+        t.note('The expected result mentions signing out; that part is not exercised (it could end the shared session).');
+      }
+    },
+  },
+  {
+    id: 'website-signed-in-page',
+    title: 'Signed-in user can open a protected page',
+    verifies: 'With the run\'s signed-in session (no new sign-in), opens the protected address (from the test case, else the successful login URL, else the application URL) and checks that it loads, shows content and does not show the login form.',
+    requiresAuth: true,
+    matches: (tc) =>
+      /\b(protected|private|restricted|authenticated|dashboard|members?|my account|after (log ?in|login|sign ?in|signing in)|signed[- ]in|logged[- ]in)\b/i.test(`${tc.title} ${tc.module || ''}`) &&
+      !SIGNED_OUT_WORDS.test(tc.title || '') &&
+      !BAD_CREDENTIALS.test(tc.title || ''),
+    async run(page, t) {
+      const explicit = namedPaths(t);
+      const target = explicit[0] ? new URL(explicit[0], t.baseUrl).href : successPath(t.auth) ? new URL(successPath(t.auth), t.baseUrl).href : t.targetUrl;
+      t.step(`Open ${target} with the signed-in session`);
+      const response = await page.goto(target, { waitUntil: 'load' });
+      await page.waitForLoadState('networkidle', { timeout: 5000 }).catch(() => {});
+      const status = response?.status() ?? 0;
+      t.check('The protected page loads (HTTP status below 400)', status > 0 && status < 400, `HTTP ${status || 'no response'} for ${page.url()}.`);
+      const form = await findSignInForm(page);
+      t.check('The signed-in user is not sent to the login form', !form, form ? `The login form is shown on ${page.url()}: the session was not accepted.` : `No login form; on ${page.url()}.`);
+      const text = normalize(await page.locator('body').innerText({ timeout: 5000 }).catch(() => ''));
+      t.check('The page shows content', text.length >= 20, `${text.length} characters of visible text.`);
+    },
+  },
+];
+
 const scenarios = [
+  ...authenticatedScenarios,
   {
     id: 'website-sign-in-form',
     title: 'Sign-in form is shown',
+    session: 'guest',
     verifies: 'The sign-in page shows a username/email field, a password field and a sign-in button, laid out without overlapping and inside the window.',
     matches: (tc) => SIGN_IN.test(tc.title || '') && /\b(render|renders|display|displays|visible|fields?|shown|appear)/i.test(tc.title || '') && !BAD_CREDENTIALS.test(tc.title || '') && !/valid credentials|success/i.test(tc.title || ''),
     async run(page, t) {
       const form = await openSignIn(page, t);
       if (!form) {
-        t.unverifiable('A sign-in form is shown', `No password field on ${page.url()} or behind a "Log in" link; this website has no sign-in form to check.`);
+        t.unverifiable('A sign-in form is shown', t.signInProblem || `No password field on ${page.url()} or behind a "Log in" link; this website has no sign-in form to check.`);
         return;
       }
       const userText = form.user ? `${(await form.user.getAttribute('type')) || 'text'} field "${(await form.user.getAttribute('placeholder')) || (await form.user.getAttribute('name')) || ''}"` : '';
@@ -327,9 +462,11 @@ const scenarios = [
   {
     id: 'website-invalid-sign-in',
     title: 'Sign-in with invalid credentials is refused',
+    session: 'guest',
     verifies: 'Submitting the sign-in form once with obviously invalid credentials keeps the user on the sign-in form and shows an error message. Never attempted when the form has a CAPTCHA.',
     matches: (tc) => SIGN_IN.test(`${tc.title} ${tc.module || ''}`) && BAD_CREDENTIALS.test(tc.title || ''),
     async run(page, t) {
+      if (t.auth) return invalidSignInWithConfiguredLogin(page, t);
       const form = await openSignIn(page, t);
       if (!form) {
         t.unverifiable('Invalid credentials are refused', `No sign-in form on ${page.url()}; this website has no sign-in to test.`);
@@ -371,13 +508,16 @@ const scenarios = [
   {
     id: 'website-protected-route',
     title: 'Protected page requires sign-in',
+    session: 'guest',
     verifies: 'Opening a protected address in a fresh, signed-out browser leads to the sign-in form instead of the protected content.',
     matches: (tc) => /\b(private|protected|restricted|unauthenticated|unauthori[sz]ed|without (log ?in|login|authentication|signing in))\b/i.test(`${tc.title} ${tc.module || ''}`) || /privateroute/i.test(tc.module || ''),
     async run(page, t) {
       const text = `${t.testData}\n${(t.testCase.testSteps || []).join('\n')}`;
       const explicit = [...text.matchAll(/(?:^|[\s"'(])(\/[a-z0-9][\w\-/]*)/gi)].map((m) => m[1]);
-      const paths = explicit.length ? [...new Set(explicit)].slice(0, 3) : ['/'];
-      if (!explicit.length) t.note('The test case names no protected address; the site root is used.');
+      const configured = !explicit.length && t.auth ? successPath(t.auth) : null;
+      const paths = explicit.length ? [...new Set(explicit)].slice(0, 3) : [configured || '/'];
+      if (configured) t.note(`The test case names no protected address; the configured successful login page ${configured} is used.`);
+      else if (!explicit.length) t.note('The test case names no protected address; the site root is used.');
       for (const path of paths) {
         const url = new URL(path, t.baseUrl).href;
         t.step(`Open ${url} without signing in (fresh browser context)`);
@@ -573,7 +713,9 @@ const scenarios = [
       const controls = await interactiveControls(page);
       t.step(`Looked for "${name}": ${line ? `found "${line.slice(0, 80)}"` : 'not mentioned'}; ${controls.inputs} input field(s), ${controls.buttons} button(s); sign-in form: ${signIn ? 'yes' : 'no'}.`);
       const label = `"${normalize(t.expected).slice(0, 120) || t.testCase.title}"`;
-      if (signIn && !line) {
+      if (signIn && !line && t.auth?.signedIn) {
+        t.unverifiable(label, `${page.url()} still shows a sign-in form after signing in with the configured account, and "${name}" is not on it.`);
+      } else if (signIn && !line) {
         t.unverifiable(
           label,
           `Not reachable without signing in: ${page.url()} shows a sign-in form${signIn.captcha ? ` with a CAPTCHA (${signIn.captcha})` : ''} and "${name}" is not on it. TestPilot stores no credentials for tested sites and does not bypass sign-in.`
@@ -596,6 +738,8 @@ const unsupported = [
   {
     pattern: /\bvalid credentials|\bsuccessful(ly)? (log ?in|sign ?in)|\b(log ?in|sign ?in) successfully/,
     module: false,
+    // "With Authentication": the configured account is used (scenario website-valid-sign-in).
+    unlessAuthenticated: true,
     reason: 'a successful sign-in needs a real account; TestPilot stores no passwords for tested sites, so it cannot sign in.',
   },
   {

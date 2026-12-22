@@ -13,6 +13,20 @@ import { findAdapter, supportedTargets } from '../execution/adapters/index.js';
 import { planTestCase, planTestCases } from '../execution/planner.js';
 import { executeRun } from '../execution/runner.js';
 import { assertSafeApplicationUrl } from '../utils/networkSafety.js';
+import { isAuthenticationEnabled, loadRunAuthentication } from './projectAuth.service.js';
+
+/**
+ * Planner options for a project: "With Authentication" applies when the project has login
+ * settings and the adapter does not sign in by itself (e.g. SauceDemo uses its demo accounts).
+ */
+const authOptions = (project, adapter) => ({ authenticated: Boolean(adapter && !adapter.ownsSignIn && isAuthenticationEnabled(project.id)) });
+
+/** Public authentication info for plans (no credentials). */
+function authenticationInfo(project, adapter) {
+  if (!isAuthenticationEnabled(project.id)) return { enabled: false };
+  if (adapter?.ownsSignIn) return { enabled: true, applied: false, note: `${adapter.name} signs in with its own demo accounts; the saved login settings are not used.` };
+  return { enabled: true, applied: true };
+}
 
 // One run at a time on this server (enforced through the database status): a run drives a real browser against an external
 // site, so parallel runs would compete for resources and interfere with each other.
@@ -67,9 +81,10 @@ export function getExecutionPlan(projectId) {
   const counts = testCaseRepository.countTestCasesByStatus(projectId);
   const adapter = findAdapter(project.applicationUrl);
   const approved = testCaseRepository.findTestCases({ projectId, status: 'APPROVED' });
-  const items = adapter ? planTestCases(adapter, approved).map(describePlan) : [];
+  const items = adapter ? planTestCases(adapter, approved, authOptions(project, adapter)).map(describePlan) : [];
   return {
     project: { id: project.id, name: project.name, applicationUrl: project.applicationUrl },
+    authentication: authenticationInfo(project, adapter),
     target: adapter
       ? { supported: true, id: adapter.id, name: adapter.name, description: adapter.description || null, generic: Boolean(adapter.publicWebTarget), features: adapter.features }
       : { supported: false, message: `Automated execution is not available for ${project.applicationUrl}.`, supportedTargets: supportedTargets() },
@@ -92,13 +107,13 @@ const STATUS_WORD = { PENDING: 'pending review', REJECTED: 'rejected', APPROVED:
  * run without being executed: BLOCKED with the planner's reason when the target does not
  * support them, otherwise SKIPPED because they are not approved. Never queued for the browser.
  */
-function planNotApproved(adapter, projectId, selected) {
+function planNotApproved(adapter, projectId, selected, options) {
   const taken = new Set(selected.map((tc) => tc.id));
   return testCaseRepository
     .findTestCases({ projectId })
     .filter((tc) => !taken.has(tc.id) && tc.reviewStatus !== 'APPROVED')
     .map((testCase) => {
-      const plan = planTestCase(adapter, testCase);
+      const plan = planTestCase(adapter, testCase, options);
       const status = STATUS_WORD[testCase.reviewStatus] || testCase.reviewStatus.toLowerCase();
       return plan.action === 'block'
         ? { testCase, plan: { action: 'block', reason: `${plan.reason} Not executed (review status: ${status}).` } }
@@ -116,7 +131,7 @@ export function getCompatibility(projectId) {
   const adapter = findAdapter(project.applicationUrl);
   const all = testCaseRepository.findTestCases({ projectId }).sort((a, b) => a.id - b.id);
   const items = adapter
-    ? planTestCases(adapter, all).map((p) => ({ ...describePlan(p), reviewStatus: p.testCase.reviewStatus }))
+    ? planTestCases(adapter, all, authOptions(project, adapter)).map((p) => ({ ...describePlan(p), reviewStatus: p.testCase.reviewStatus }))
     : [];
   return {
     project: { id: project.id, name: project.name, applicationUrl: project.applicationUrl },
@@ -173,9 +188,13 @@ export async function startRun(projectId, { testCaseIds, includeNotApproved = fa
     });
   }
 
-  let items = planTestCases(adapter, selected);
-  if (includeNotApproved) items = [...items, ...planNotApproved(adapter, projectId, selected)].sort((a, b) => a.testCase.id - b.testCase.id);
+  const options = authOptions(project, adapter);
+  let items = planTestCases(adapter, selected, options);
+  if (includeNotApproved) items = [...items, ...planNotApproved(adapter, projectId, selected, options)].sort((a, b) => a.testCase.id - b.testCase.id);
   const settings = settingsSnapshot();
+  // Decrypted in memory for this run only; problems (e.g. unreadable credentials) are reported per test.
+  const auth = options.authenticated ? loadRunAuthentication(project.id) : null;
+  if (auth) settings.authentication = { enabled: true, loginUrl: auth.loginUrl, ...(auth.problem ? { problem: auth.problem } : {}) };
   const runId = runs.createRun({
     projectId: project.id,
     browser: adapter.browser,
@@ -186,7 +205,7 @@ export async function startRun(projectId, { testCaseIds, includeNotApproved = fa
   });
   const scenarios = new Map(adapter.scenarios.map((s) => [s.id, s]));
 
-  const promise = executeRun(runId, { adapter, scenarios, settings })
+  const promise = executeRun(runId, { adapter, scenarios, settings, auth })
     .catch((error) => console.error(`[execution] run ${runId} crashed:`, error?.message || error))
     .finally(() => {
       if (activeRun?.runId === runId) activeRun = null;

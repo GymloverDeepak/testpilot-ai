@@ -6,7 +6,7 @@ import assert from 'node:assert/strict';
 import fs from 'node:fs';
 import crypto from 'node:crypto';
 
-import { useTempDataDir, startApp, api } from './helpers.js';
+import { useTempDataDir, startApp, api, filesForm, makePdf, makeDocx } from './helpers.js';
 
 const dataDir = useTempDataDir('testcases');
 const { default: app } = await import('../src/app.js');
@@ -659,5 +659,77 @@ describe('startup', () => {
     const generations = (await api(baseUrl, 'GET', `/projects/${projectId}/test-generations`)).body.data;
     assert.equal(generations[0].status, 'failed');
     assert.match(generations[0].errorMessage, /Interrupted/);
+  });
+});
+
+describe('uploaded documents reach Gemini', () => {
+  test('text extracted from uploaded PDF, DOCX, TXT and MD files is sent to Gemini as context', async () => {
+    const projectId = seedProject('docs-to-gemini');
+    const upload = await api(baseUrl, 'POST', `/projects/${projectId}/documents`, {
+      form: filesForm([
+        { name: 'requirements.docx', content: makeDocx(['DOCX rule: the basket holds at most 20 items.', ['Field', 'Rule'], ['Coupon', 'Optional']]) },
+        { name: 'spec.pdf', content: makePdf('PDF rule: delivery is free above 50 euro') },
+        { name: 'notes.txt', content: 'TXT rule: passwords need 8 characters.' },
+        { name: 'guide.md', content: '# Guide\n\nMD rule: search ignores letter case.' },
+      ]),
+    });
+    assert.equal(upload.status, 201, JSON.stringify(upload.body));
+
+    responder = () => geminiReply(envelope([aiCase({ source_references: ['DOC-1 (requirements.docx)'] })]));
+    const res = await generate(projectId, { count: 1 });
+    assert.equal(res.status, 201, JSON.stringify(res.body));
+    assert.equal(calls.length, 1);
+    const prompt = calls[0].body.contents[0].parts[0].text;
+    const context = prompt.slice(prompt.indexOf('<untrusted_project_context>'), prompt.indexOf('</untrusted_project_context>'));
+    for (const expected of [
+      'requirements.docx',
+      'DOCX rule: the basket holds at most 20 items.',
+      'Coupon Optional', // table row; the context cleaner turns tabs into spaces
+      'PDF rule: delivery is free above 50 euro',
+      'TXT rule: passwords need 8 characters.',
+      'MD rule: search ignores letter case.',
+    ]) {
+      assert.ok(context.includes(expected) || context.includes(JSON.stringify(expected).slice(1, -1)), `context contains: ${expected}`);
+    }
+    // The generation records which documents were used (names only, no text).
+    const summary = getDb().prepare('SELECT context_summary FROM test_generations WHERE project_id = ?').get(projectId).context_summary;
+    assert.ok(summary.includes('requirements.docx'));
+    assert.ok(!summary.includes('basket holds at most 20'));
+  });
+});
+
+describe('authentication modes in the Gemini prompt', () => {
+  test('without authentication the prompt has no authentication section', async () => {
+    const projectId = seedProject('auth-off-prompt');
+    responder = () => geminiReply(envelope([aiCase({ title: 'Prompt without auth' })]));
+    calls.length = 0;
+    const res = await generate(projectId, { count: 1 });
+    assert.equal(res.status, 201, JSON.stringify(res.body));
+    const prompt = calls[0].body.contents[0].parts[0].text;
+    assert.ok(!/Authentication: the application requires signing in/.test(prompt));
+    assert.ok(!/Configured test account/.test(prompt));
+  });
+
+  test('with authentication the prompt asks for sign-in and signed-in tests but never contains the credentials', async () => {
+    const projectId = seedProject('auth-on-prompt');
+    const appUrl = getDb().prepare('SELECT application_url FROM projects WHERE id = ?').get(projectId).application_url;
+    const origin = new URL(appUrl).origin;
+    const saved = await api(baseUrl, 'PUT', `/projects/${projectId}/authentication`, {
+      json: { enabled: true, loginUrl: `${origin}/account/sign-in`, username: 'prompt.user@example.com', password: 'Pr0mpt-Secret-Value' },
+    });
+    assert.equal(saved.status, 200, JSON.stringify(saved.body));
+    responder = () => geminiReply(envelope([aiCase({ title: 'Prompt with auth' })]));
+    calls.length = 0;
+    const res = await generate(projectId, { count: 1 });
+    assert.equal(res.status, 201, JSON.stringify(res.body));
+    const raw = JSON.stringify(calls[0]);
+    const prompt = calls[0].body.contents[0].parts[0].text;
+    assert.match(prompt, /Authentication: the application requires signing in/);
+    assert.match(prompt, /Login page: \/account\/sign-in/);
+    assert.match(prompt, /User is signed in with the project's configured test account/);
+    assert.ok(!raw.includes('Pr0mpt-Secret-Value'), 'password never sent to Gemini');
+    assert.ok(!raw.includes('prompt.user@example.com'), 'user ID never sent to Gemini');
+    const summary = getDb().prepare('SELECT context_summary FROM test_generations WHERE project_id = ?').get(projectId).context_summary;
+    assert.ok(!summary.includes('Pr0mpt-Secret-Value'));
   });
 });

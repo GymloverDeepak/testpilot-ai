@@ -7,6 +7,14 @@ import { analyzeRepository } from './repositoryAnalysis.service.js';
 import { getRepository } from './github.service.js';
 import { deleteProjectFiles } from './document.service.js';
 import { deleteProjectScreenshots } from './testRun.service.js';
+import { assertEncryptionAvailable } from '../utils/credentialCrypto.js';
+import {
+  publicAuthentication,
+  removeAuthentication,
+  storeAuthSettings,
+  updateAuthentication as updateAuthSettings,
+  validateAuthInput,
+} from './projectAuth.service.js';
 
 function duplicateError(existing) {
   const message = `This repository is already added as project "${existing.name}".`;
@@ -35,9 +43,20 @@ export async function createProject(input) {
     if (!(err instanceof ApiError)) throw err;
     fieldErrors.push(...err.errors);
   }
+  // Optional login settings: checked before GitHub is contacted.
+  let auth = { enabled: false };
+  if (input.authentication?.enabled && applicationUrl) {
+    try {
+      auth = validateAuthInput(input.authentication, applicationUrl);
+    } catch (err) {
+      if (!(err instanceof ApiError)) throw err;
+      fieldErrors.push(...err.errors);
+    }
+  }
   if (fieldErrors.length) {
     throw new ApiError(400, fieldErrors[0].message, { code: 'VALIDATION_FAILED', errors: fieldErrors });
   }
+  if (auth.enabled) assertEncryptionAvailable();
 
   // 2. Cheap duplicate check before calling GitHub.
   const existing = projects.findProjectByRepository(repoRef.owner, repoRef.repo);
@@ -64,7 +83,8 @@ export async function createProject(input) {
         repositoryVisibility: metadata.visibility,
         repositoryStatus: ['completed', 'empty'].includes(analysis.status) ? 'connected' : 'partial',
       },
-      analysis
+      analysis,
+      { afterInsert: auth.enabled ? (projectId) => storeAuthSettings(projectId, auth.settings) : undefined }
     );
   } catch (err) {
     // A concurrent request may have inserted the same repository.
@@ -74,18 +94,29 @@ export async function createProject(input) {
     throw err;
   }
 
-  return projects.findProjectById(id);
+  return getProject(id);
 }
 
 export function listProjects() {
   return projects.findAllProjects();
 }
 
+/** One project, with its authentication mode (never the password or the full username). */
 export function getProject(id) {
+  const project = projects.findProjectById(id);
+  if (!project) throw new ApiError(404, 'Project not found.', { code: 'PROJECT_NOT_FOUND' });
+  return { ...project, authentication: publicAuthentication(project.id) };
+}
+
+function requireProject(id) {
   const project = projects.findProjectById(id);
   if (!project) throw new ApiError(404, 'Project not found.', { code: 'PROJECT_NOT_FOUND' });
   return project;
 }
+
+export const getAuthentication = (id) => publicAuthentication(requireProject(id).id);
+export const updateAuthentication = (id, input) => updateAuthSettings(requireProject(id), input);
+export const deleteAuthentication = (id) => removeAuthentication(requireProject(id).id);
 
 /** Deletes the project, its database rows (cascade) and its uploaded files. */
 export async function deleteProject(id) {

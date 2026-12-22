@@ -20,7 +20,7 @@ const CREATE_STEPS = [
   'Open New Project from the sidebar.',
   'Enter a project name, the GitHub repository URL and the public URL where the application runs.',
   'When you leave the repository field, TestPilot checks it on GitHub and shows what it found.',
-  'Optionally describe the application and add documentation (PDF, TXT or MD, up to 10 MB each, 5 per project).',
+  'Optionally describe the application and add documentation (PDF, DOCX, TXT or MD, up to 10 MB each, 5 per project).',
   'Select Create Project. The project is saved with its repository details, documents are uploaded, and the project page opens.',
 ];
 

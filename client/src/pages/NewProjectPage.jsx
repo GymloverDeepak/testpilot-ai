@@ -19,12 +19,17 @@ import Button from '../components/ui/Button.jsx';
 import ProgressBar from '../components/ui/ProgressBar.jsx';
 import FormField, { inputClasses } from '../components/ui/FormField.jsx';
 import FileDropzone from '../components/projects/FileDropzone.jsx';
+import AuthenticationFields from '../components/projects/AuthenticationFields.jsx';
 import { createProject } from '../services/project.service.js';
 import { uploadDocuments } from '../services/document.service.js';
 import { verifyRepository } from '../services/github.service.js';
 import { getErrorMessage, getFieldErrors, getFileErrors } from '../services/apiErrors.js';
 import {
   DESCRIPTION_MAX_LENGTH,
+  EMPTY_AUTH,
+  authFieldErrors,
+  authenticationPayload,
+  validateAuthentication,
   validateDocFiles,
   validateProjectField,
   validateProjectForm,
@@ -102,6 +107,9 @@ export default function NewProjectPage() {
   // phase: idle | creating | uploading
   const [submission, setSubmission] = useState({ phase: 'idle', progress: 0 });
   const [formError, setFormError] = useState('');
+  // Optional "With Authentication" mode (off by default: the existing behaviour).
+  const [auth, setAuth] = useState(EMPTY_AUTH);
+  const [authErrors, setAuthErrors] = useState({});
 
   const busy = submission.phase !== 'idle';
 
@@ -159,9 +167,16 @@ export default function NewProjectPage() {
     const formErrors = validateProjectForm(values);
     setErrors(formErrors);
     setTouched(Object.fromEntries(FIELD_ORDER.map((f) => [f, true])));
+    const authProblems = validateAuthentication(auth, values.applicationUrl);
+    setAuthErrors(authProblems);
     const firstInvalid = FIELD_ORDER.find((f) => formErrors[f]);
     if (firstInvalid) {
       fieldRefs.current[firstInvalid]?.focus();
+      return;
+    }
+    const firstAuthInvalid = Object.keys(authProblems)[0];
+    if (firstAuthInvalid) {
+      document.getElementById(`auth-${firstAuthInvalid}`)?.focus();
       return;
     }
 
@@ -176,10 +191,13 @@ export default function NewProjectPage() {
         githubUrl: values.githubUrl.trim(),
         applicationUrl: values.applicationUrl.trim(),
         description: values.description.trim() || null,
+        // Sent only when enabled, so a project without authentication is created exactly as before.
+        ...(auth.enabled ? { authentication: authenticationPayload(auth) } : {}),
       });
     } catch (error) {
       const fieldErrors = getFieldErrors(error);
       setErrors((prev) => ({ ...prev, ...fieldErrors }));
+      setAuthErrors(authFieldErrors(fieldErrors));
       setFormError(getErrorMessage(error));
       const firstServerInvalid = FIELD_ORDER.find((f) => fieldErrors[f]);
       if (firstServerInvalid) fieldRefs.current[firstServerInvalid]?.focus();
@@ -318,6 +336,26 @@ export default function NewProjectPage() {
                     className={inputClasses(errors.description, 'resize-y py-3')}
                   />
                 </FormField>
+              </section>
+
+              <section className="space-y-4 p-5 sm:p-6" aria-labelledby="auth-setup-heading">
+                <div>
+                  <h2 id="auth-setup-heading" className="text-base font-semibold text-white">
+                    Authentication Setup <span className="text-xs font-normal text-slate-500">(optional)</span>
+                  </h2>
+                  <p className="mt-0.5 text-sm text-slate-400">
+                    Leave this off for public websites. Turn it on when the pages to test require signing in.
+                  </p>
+                </div>
+                <AuthenticationFields
+                  value={auth}
+                  onChange={(next) => {
+                    setAuth(next);
+                    if (Object.keys(authErrors).length) setAuthErrors(validateAuthentication(next, values.applicationUrl));
+                  }}
+                  errors={authErrors}
+                  disabled={busy}
+                />
               </section>
 
               <section className="space-y-4 p-5 sm:p-6">

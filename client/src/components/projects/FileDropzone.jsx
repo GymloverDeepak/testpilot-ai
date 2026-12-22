@@ -1,8 +1,9 @@
-import { useRef, useState } from 'react';
+import { useEffect, useRef, useState } from 'react';
 import { AlertCircle, FileText, UploadCloud, X } from 'lucide-react';
 
 import {
   ALLOWED_DOC_EXTENSIONS,
+  DOC_ACCEPT,
   MAX_DOC_FILES,
   getFileExtension,
 } from '../../utils/validation.js';
@@ -10,9 +11,12 @@ import { formatFileSize } from '../../utils/format.js';
 
 const EXTENSION_STYLES = {
   pdf: 'bg-rose-500/10 text-rose-300 ring-rose-400/25',
+  docx: 'bg-sky-500/10 text-sky-300 ring-sky-400/25',
   md: 'bg-primary-500/10 text-primary-300 ring-primary-400/25',
   txt: 'bg-slate-500/10 text-slate-300 ring-slate-400/25',
 };
+
+const hasFiles = (event) => Array.from(event.dataTransfer?.types || []).includes('Files');
 
 /**
  * Drag-and-drop file picker. It only selects files; the parent validates them
@@ -30,13 +34,37 @@ export default function FileDropzone({
   disabled = false,
 }) {
   const inputRef = useRef(null);
+  const zoneRef = useRef(null);
   const [dragging, setDragging] = useState(false);
   const isFull = disabled || existingCount + files.length >= MAX_DOC_FILES;
+
+  // A file dropped next to the zone would make the browser open it and leave the
+  // page (losing the form). While this picker is shown, such drops are ignored.
+  useEffect(() => {
+    const outside = (event) => {
+      if (hasFiles(event) && !zoneRef.current?.contains(event.target)) {
+        event.preventDefault();
+        if (event.type === 'dragover') event.dataTransfer.dropEffect = 'none';
+      }
+    };
+    window.addEventListener('dragover', outside);
+    window.addEventListener('drop', outside);
+    return () => {
+      window.removeEventListener('dragover', outside);
+      window.removeEventListener('drop', outside);
+    };
+  }, []);
 
   const handleDrop = (event) => {
     event.preventDefault();
     setDragging(false);
-    if (!isFull && event.dataTransfer.files.length) onAddFiles(Array.from(event.dataTransfer.files));
+    // When the list is full, the files still go to validation so the user sees why they were not added.
+    if (!disabled && event.dataTransfer.files.length) onAddFiles(Array.from(event.dataTransfer.files));
+  };
+
+  const handleDragLeave = (event) => {
+    // Moving over the zone's own children fires dragleave too; only reset when really leaving.
+    if (!event.currentTarget.contains(event.relatedTarget)) setDragging(false);
   };
 
   const handleChange = (event) => {
@@ -47,11 +75,14 @@ export default function FileDropzone({
   return (
     <div className="space-y-3">
       <div
+        ref={zoneRef}
+        data-testid="documentation-dropzone"
         onDragOver={(e) => {
           e.preventDefault();
-          setDragging(true);
+          e.dataTransfer.dropEffect = disabled ? 'none' : 'copy';
+          if (!disabled) setDragging(true);
         }}
-        onDragLeave={() => setDragging(false)}
+        onDragLeave={handleDragLeave}
         onDrop={handleDrop}
         className={`flex flex-col items-center justify-center rounded-2xl border-2 border-dashed px-6 py-9 text-center transition-colors ${
           dragging
@@ -86,7 +117,7 @@ export default function FileDropzone({
           id="documentation"
           type="file"
           multiple
-          accept={ALLOWED_DOC_EXTENSIONS.map((e) => `.${e}`).join(',')}
+          accept={DOC_ACCEPT}
           onChange={handleChange}
           className="sr-only"
           tabIndex={-1}

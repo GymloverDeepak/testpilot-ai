@@ -79,6 +79,12 @@ const env = {
   geminiModel: readGeminiModel(),
   geminiTimeoutMs: readGeminiTimeout(),
 
+  // Encryption key for project login credentials (AES-256-GCM, server-only, never logged).
+  // 32 bytes as 64 hex characters or base64. When unset outside production, a random key is
+  // created once in DATA_DIR/credentials.key (see utils/credentialCrypto.js).
+  credentialsEncryptionKey: (process.env.CREDENTIALS_ENCRYPTION_KEY || '').trim(),
+  credentialsKeyFile: path.join(dataDir, 'credentials.key'),
+
   // Playwright test execution (Phase 5). Timeouts are configurable; Chromium runs headless
   // unless EXECUTION_HEADLESS=false (useful for watching a run locally).
   screenshotsDir: path.join(dataDir, 'screenshots'),

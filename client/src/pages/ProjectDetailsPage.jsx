@@ -12,6 +12,7 @@ import {
   Folder,
   FolderGit2,
   Globe,
+  KeyRound,
   Loader2,
   PlayCircle,
   RefreshCw,
@@ -30,14 +31,22 @@ import LoadingState from '../components/ui/LoadingState.jsx';
 import EmptyState from '../components/ui/EmptyState.jsx';
 import Modal, { DetailRow } from '../components/ui/Modal.jsx';
 import FileDropzone from '../components/projects/FileDropzone.jsx';
+import AuthenticationFields from '../components/projects/AuthenticationFields.jsx';
 import useDocumentTitle from '../hooks/useDocumentTitle.js';
 import { useProject } from '../hooks/useProjects.js';
-import { deleteProject } from '../services/project.service.js';
+import { deleteProject, disableAuthentication, saveAuthentication } from '../services/project.service.js';
 import { getProjectTestCaseCounts } from '../services/testCase.service.js';
 import { listTestRuns } from '../services/testRun.service.js';
 import { deleteDocument, getDocumentText, listDocuments, uploadDocuments } from '../services/document.service.js';
-import { getErrorMessage, getFileErrors } from '../services/apiErrors.js';
-import { MAX_DOC_FILES, validateDocFiles } from '../utils/validation.js';
+import { getErrorMessage, getFieldErrors, getFileErrors } from '../services/apiErrors.js';
+import {
+  EMPTY_AUTH,
+  MAX_DOC_FILES,
+  authFieldErrors,
+  authenticationPayload,
+  validateAuthentication,
+  validateDocFiles,
+} from '../utils/validation.js';
 import { formatDateTime, formatFileSize, formatNumber } from '../utils/format.js';
 
 const toTime = (iso) => (iso ? new Date(iso).getTime() : null);
@@ -319,7 +328,7 @@ function DocumentsCard({ projectId, onCountChange }) {
     <Card>
       <CardHeader
         title="Documentation"
-        description={`PDF, TXT or MD, up to 10 MB each, ${MAX_DOC_FILES} per project. Extracted text is used as context for AI test case generation.`}
+        description={`PDF, DOCX, TXT or MD, up to 10 MB each, ${MAX_DOC_FILES} per project. Extracted text is used as context for AI test case generation.`}
         actions={
           <span className="text-xs text-slate-400 tabular-nums">
             {documents.length}/{MAX_DOC_FILES}
@@ -411,6 +420,125 @@ function DocumentsCard({ projectId, onCountChange }) {
         )}
       </div>
       {viewing && <DocumentTextModal projectId={projectId} doc={viewing} onClose={() => setViewing(null)} />}
+    </Card>
+  );
+}
+
+/** "Without / With Authentication" mode of the project. Never receives the password or the full user ID. */
+function AuthenticationCard({ project }) {
+  const [current, setCurrent] = useState(project.authentication || { enabled: false });
+  const [editing, setEditing] = useState(false);
+  const [form, setForm] = useState(EMPTY_AUTH);
+  const [errors, setErrors] = useState({});
+  const [busy, setBusy] = useState(false);
+  const [message, setMessage] = useState(null); // { tone, text }
+
+  const startEditing = () => {
+    setForm({
+      ...EMPTY_AUTH,
+      enabled: true,
+      loginUrl: current.loginUrl || '',
+      usernameSelector: current.usernameSelector || '',
+      passwordSelector: current.passwordSelector || '',
+      submitSelector: current.submitSelector || '',
+      successCheck: current.successCheck || '',
+    });
+    setErrors({});
+    setMessage(null);
+    setEditing(true);
+  };
+
+  const finish = (next, text) => {
+    setCurrent(next);
+    setForm(EMPTY_AUTH); // drop the typed password from memory
+    setEditing(false);
+    setMessage({ tone: 'success', text });
+  };
+
+  const save = async (event) => {
+    event.preventDefault();
+    if (busy) return;
+    // A stored setting that cannot be decrypted needs the user ID and password again.
+    const saved = current.enabled && current.status !== 'error';
+    const problems = validateAuthentication(form, project.applicationUrl, { saved });
+    setErrors(problems);
+    if (Object.keys(problems).length) return;
+    setBusy(true);
+    try {
+      if (!form.enabled) {
+        if (current.enabled) await disableAuthentication(project.id);
+        finish({ enabled: false }, 'Authentication disabled. Runs open the application URL directly; the saved credentials were deleted.');
+      } else {
+        const next = await saveAuthentication(project.id, authenticationPayload(form));
+        finish(next, 'Authentication settings saved. Approved test cases will run after signing in.');
+      }
+    } catch (error) {
+      setErrors(authFieldErrors(getFieldErrors(error)));
+      setMessage({ tone: 'error', text: getErrorMessage(error) });
+    } finally {
+      setBusy(false);
+    }
+  };
+
+  return (
+    <Card>
+      <CardHeader
+        title="Authentication"
+        description={
+          current.enabled
+            ? "With Authentication: approved test cases run after signing in with this project's test account."
+            : 'Without Authentication: test runs open the application URL directly (public access).'
+        }
+        actions={
+          !editing && (
+            <Button size="sm" variant="secondary" icon={KeyRound} onClick={startEditing}>
+              {current.enabled ? 'Edit' : 'Set up'}
+            </Button>
+          )
+        }
+      />
+      <div className="space-y-4 px-5 pb-5 sm:px-6 sm:pb-6" data-testid="authentication-card">
+        {message && (
+          <Banner tone={message.tone} onDismiss={() => setMessage(null)}>
+            <p>{message.text}</p>
+          </Banner>
+        )}
+        {current.enabled && current.status === 'error' && !editing && (
+          <Banner tone="error">
+            <p>{current.problem}</p>
+          </Banner>
+        )}
+        {editing ? (
+          <form onSubmit={save} noValidate className="space-y-4">
+            <AuthenticationFields
+              value={form}
+              onChange={setForm}
+              errors={errors}
+              disabled={busy}
+              saved={current.enabled && current.status !== 'error' ? current : null}
+              idPrefix="edit-auth"
+            />
+            <div className="flex flex-col-reverse gap-2 sm:flex-row sm:justify-end">
+              <Button variant="secondary" onClick={() => setEditing(false)} disabled={busy}>
+                Cancel
+              </Button>
+              <Button type="submit" disabled={busy}>
+                {busy && <Loader2 size={16} className="animate-spin" aria-hidden="true" />}
+                {busy ? 'Saving...' : 'Save'}
+              </Button>
+            </div>
+          </form>
+        ) : current.enabled ? (
+          <dl className="divide-y divide-navy-700/70">
+            <DetailRow label="Login URL">
+              <span className="break-all">{current.loginUrl}</span>
+            </DetailRow>
+            <DetailRow label="User ID">{current.username || 'unavailable'}</DetailRow>
+            <DetailRow label="Password">{current.passwordSaved ? 'Saved (encrypted)' : 'Missing'}</DetailRow>
+            <DetailRow label="Success check">{current.successCheck || 'Login form disappears'}</DetailRow>
+          </dl>
+        ) : null}
+      </div>
     </Card>
   );
 }
@@ -546,6 +674,7 @@ export default function ProjectDetailsPage() {
         <div className="space-y-6 xl:col-span-2">
           <RepositoryCard project={project} />
           <DocumentsCard projectId={project.id} onCountChange={setDocCount} />
+          <AuthenticationCard key={project.id} project={project} />
         </div>
 
         <aside className="space-y-6">

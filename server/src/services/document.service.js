@@ -10,19 +10,22 @@ import ApiError from '../utils/ApiError.js';
 import * as documents from '../db/documentRepository.js';
 import { findProjectById } from '../db/projectRepository.js';
 import { extractText } from './textExtraction.service.js';
+import { DOCX_MIME_TYPE, readDocx } from './docx.service.js';
 
 export const MAX_DOCUMENT_SIZE_MB = 10;
 export const MAX_DOCUMENT_SIZE_BYTES = MAX_DOCUMENT_SIZE_MB * 1024 * 1024;
 export const MAX_DOCUMENTS_PER_PROJECT = 5;
+export const SUPPORTED_FORMATS_TEXT = 'PDF, DOCX, TXT or MD';
 
 const TYPES = {
   pdf: { mimeType: 'application/pdf', kind: 'pdf' },
+  docx: { mimeType: DOCX_MIME_TYPE, kind: 'docx' },
   txt: { mimeType: 'text/plain', kind: 'text' },
   md: { mimeType: 'text/markdown', kind: 'text' },
   markdown: { mimeType: 'text/markdown', kind: 'text' },
 };
-const STORED_EXTENSION = { 'application/pdf': 'pdf', 'text/plain': 'txt', 'text/markdown': 'md' };
-const STORED_NAME_PATTERN = /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}\.(pdf|txt|md)$/;
+const STORED_EXTENSION = { 'application/pdf': 'pdf', [DOCX_MIME_TYPE]: 'docx', 'text/plain': 'txt', 'text/markdown': 'md' };
+const STORED_NAME_PATTERN = /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}\.(pdf|docx|txt|md)$/;
 
 /* ------------------------------ Validation ------------------------------ */
 
@@ -39,16 +42,28 @@ export function sanitizeFilename(name) {
 const extensionOf = (name) => (name.includes('.') ? name.split('.').pop().toLowerCase() : '');
 
 /**
- * Checks a text file really is text: valid UTF-8, no NUL bytes and almost no
- * other control characters. Returns the decoded text or null.
+ * Checks a text file really is text and decodes it. Accepts UTF-8 (with or
+ * without BOM), UTF-16 with a BOM (Notepad "Unicode") and, for files that are
+ * not valid UTF-8, Windows-1252 ("ANSI"). Rejects NUL bytes (binary data) and
+ * more than a few other control characters. Returns the decoded text or null.
  */
 function decodeTextFile(buffer) {
-  if (buffer.includes(0)) return null;
   let text;
-  try {
-    text = new TextDecoder('utf-8', { fatal: true }).decode(buffer);
-  } catch {
-    return null;
+  const utf16 = buffer[0] === 0xff && buffer[1] === 0xfe ? 'utf-16le' : buffer[0] === 0xfe && buffer[1] === 0xff ? 'utf-16be' : null;
+  if (utf16) {
+    try {
+      text = new TextDecoder(utf16, { fatal: true }).decode(buffer);
+    } catch {
+      return null;
+    }
+    if (text.includes('\u0000')) return null;
+  } else {
+    if (buffer.includes(0)) return null;
+    try {
+      text = new TextDecoder('utf-8', { fatal: true }).decode(buffer);
+    } catch {
+      text = new TextDecoder('windows-1252').decode(buffer);
+    }
   }
   text = text.replace(/^﻿/, '');
   // eslint-disable-next-line no-control-regex
@@ -69,7 +84,7 @@ function inspectFile(file) {
   const type = TYPES[extension];
 
   if (!originalFilename) return { ok: false, message: 'File name is missing.' };
-  if (!type) return { ok: false, message: 'Unsupported file type. Use PDF, TXT or MD.' };
+  if (!type) return { ok: false, message: `Unsupported file type. Use ${SUPPORTED_FORMATS_TEXT}.` };
   if (file.size === 0) return { ok: false, message: 'File is empty.' };
   if (file.size > MAX_DOCUMENT_SIZE_BYTES) return { ok: false, message: `File is larger than ${MAX_DOCUMENT_SIZE_MB} MB.` };
 
@@ -77,8 +92,14 @@ function inspectFile(file) {
     if (!looksLikePdf(file.buffer)) return { ok: false, message: 'File content is not a valid PDF.' };
     return { ok: true, originalFilename, type };
   }
+  if (type.kind === 'docx') {
+    // Content check and text extraction in one step: a renamed non-Word file fails here.
+    const docx = readDocx(file.buffer);
+    if (!docx.ok) return { ok: false, message: docx.message };
+    return { ok: true, originalFilename, type, text: docx.text };
+  }
   const text = decodeTextFile(file.buffer);
-  if (text === null) return { ok: false, message: 'File is not a UTF-8 text file.' };
+  if (text === null) return { ok: false, message: 'File is not a readable text file (use UTF-8, UTF-16 or Windows-1252 text).' };
   return { ok: true, originalFilename, type, text };
 }
 
@@ -176,7 +197,8 @@ export async function uploadDocuments(projectId, files) {
       await fs.writeFile(filePath, file.buffer, { flag: 'wx', mode: 0o600 });
       written.push(filePath);
 
-      const extraction = await extractText(file.buffer, result.type.kind, result.text);
+      // DOCX text was already read during validation; it is stored like text files.
+      const extraction = await extractText(file.buffer, result.type.kind === 'pdf' ? 'pdf' : 'text', result.text);
       records.push({
         originalFilename: result.originalFilename,
         storedFilename,

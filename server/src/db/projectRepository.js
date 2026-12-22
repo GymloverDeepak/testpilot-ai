@@ -93,7 +93,7 @@ export function findProjectByRepository(owner, repositoryName) {
  * Returns the new project id. Throws the SQLite error on constraint violations
  * (e.g. SQLITE_CONSTRAINT_UNIQUE for a duplicate repository).
  */
-export function insertProject(project, analysis) {
+export function insertProject(project, analysis, { afterInsert } = {}) {
   const db = getDb();
   const timestamp = now();
 
@@ -138,6 +138,8 @@ export function insertProject(project, analysis) {
       analyzedAt: timestamp,
     });
 
+    // Optional extra rows that need the new id (e.g. login settings), in the same transaction.
+    afterInsert?.(Number(lastInsertRowid));
     return Number(lastInsertRowid);
   })();
 }

@@ -6,6 +6,7 @@ import env from '../config/env.js';
 import ApiError from '../utils/ApiError.js';
 import * as repository from '../db/testCaseRepository.js';
 import { buildProjectContext } from './projectContext.service.js';
+import { findAuthSettings } from '../db/projectAuthRepository.js';
 import { assertGeminiConfigured, generateStructuredJson, getGeminiStatus } from './gemini.service.js';
 import {
   CATEGORIES,
@@ -50,7 +51,22 @@ TEST CASE RULES:
 /** Removes our delimiter tags from untrusted text so it cannot close the data block. */
 const neutralizeTags = (text) => text.replace(/<\s*\/?\s*untrusted_project_context\s*>/gi, '[tag removed]');
 
-function buildUserPrompt({ count, categories, context, previousProblems }) {
+/**
+ * "With Authentication" only: trusted instructions about the configured sign-in. Contains the
+ * login page path, never the user ID or password (they are not loaded for generation at all).
+ */
+export function authenticationInstructions(authentication) {
+  if (!authentication?.enabled) return '';
+  return `
+
+Authentication: the application requires signing in, and a test account is configured in TestPilot for automated runs. The account's user ID and password are deliberately not given to you; never invent or write real credentials.
+- Login page: ${authentication.loginPath}
+- Include sign-in test cases: a successful sign-in with the configured test account, and a rejected sign-in with a wrong password.
+- Include test cases for workflows of a signed-in user (pages and features behind the sign-in), based on the context.
+- For every test case that needs a signed-in user, set "preconditions" to include "User is signed in with the project's configured test account", and in "test_data" refer to the credentials only as "Configured test account".`;
+}
+
+function buildUserPrompt({ count, categories, context, previousProblems, authentication }) {
   const categoryLines = categories.map((c) => `- ${c}: ${CATEGORY_DESCRIPTIONS[c]}`).join('\n');
   const repair = previousProblems?.length
     ? `\n\nYour previous answer could not be used because of these problems:\n${previousProblems
@@ -65,7 +81,7 @@ ${categoryLines}
 
 Allowed priorities: ${PRIORITIES.join(', ')} (HIGH = critical user journeys, MEDIUM = important but not blocking, LOW = minor).
 
-Limits: titles up to ${LIMITS.title} characters, modules up to ${LIMITS.module} characters, at most ${LIMITS.steps} steps per test case, at most ${LIMITS.references} source references and ${LIMITS.assumptions} assumptions.${repair}
+Limits: titles up to ${LIMITS.title} characters, modules up to ${LIMITS.module} characters, at most ${LIMITS.steps} steps per test case, at most ${LIMITS.references} source references and ${LIMITS.assumptions} assumptions.${authenticationInstructions(authentication)}${repair}
 
 <untrusted_project_context>
 ${neutralizeTags(JSON.stringify(context, null, 1))}
@@ -206,6 +222,7 @@ export function analyzeProject(projectId) {
 export async function generateTestCases(projectId, { count, categories }) {
   const { context, summary, knownSources } = buildProjectContext(projectId); // 404 if missing
   assertGeminiConfigured(); // 503 before anything is stored
+  const authentication = generationAuthentication(projectId);
 
   if (activeProjects.has(projectId) || repository.hasRunningGeneration(projectId)) {
     throw new ApiError(409, 'Test cases are already being generated for this project. Wait for it to finish.', {
@@ -227,7 +244,7 @@ export async function generateTestCases(projectId, { count, categories }) {
     const responseJsonSchema = buildResponseJsonSchema(allowedCategories);
     const validationOptions = { categories: allowedCategories, knownSources };
 
-    let attempt = await requestAndValidate({ count, categories: allowedCategories, context, responseJsonSchema, validationOptions });
+    let attempt = await requestAndValidate({ count, categories: allowedCategories, context, responseJsonSchema, validationOptions, authentication });
     // One controlled retry when the answer is malformed or contains invalid items.
     if (!attempt.ok) {
       try {
@@ -237,6 +254,7 @@ export async function generateTestCases(projectId, { count, categories }) {
           context,
           responseJsonSchema,
           validationOptions,
+          authentication,
           previousProblems: attempt.problems,
         });
         // Use the retry unless it is worse than the first answer.
@@ -275,8 +293,8 @@ export async function generateTestCases(projectId, { count, categories }) {
   }
 }
 
-async function requestAndValidate({ count, categories, context, responseJsonSchema, validationOptions, previousProblems }) {
-  const userText = buildUserPrompt({ count, categories, context, previousProblems });
+async function requestAndValidate({ count, categories, context, responseJsonSchema, validationOptions, previousProblems, authentication }) {
+  const userText = buildUserPrompt({ count, categories, context, previousProblems, authentication });
   if (userText.length > MAX_PROMPT_CHARS) {
     throw new ApiError(413, 'The project context is too large to send to Gemini.', { code: 'CONTEXT_TOO_LARGE' });
   }
@@ -291,6 +309,19 @@ async function requestAndValidate({ count, categories, context, responseJsonSche
     result.problems.unshift('The answer was too long and was cut off. Write fewer, shorter test cases.');
   }
   return result;
+}
+
+/** Login page path for the prompt, read from the non-secret column only (credentials are never decrypted here). */
+function generationAuthentication(projectId) {
+  const settings = findAuthSettings(projectId);
+  if (!settings) return { enabled: false };
+  let loginPath = '/';
+  try {
+    loginPath = new URL(settings.loginUrl).pathname.slice(0, 200);
+  } catch {
+    /* keep "/" */
+  }
+  return { enabled: true, loginPath };
 }
 
 // Exposed for tests.

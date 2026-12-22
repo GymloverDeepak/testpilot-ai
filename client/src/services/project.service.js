@@ -24,3 +24,20 @@ export async function deleteProject(id) {
   const { data } = await api.delete(`/projects/${encodeURIComponent(id)}`);
   return data.data;
 }
+
+// Optional login settings ("With Authentication"). Responses never contain the password
+// or the full user ID.
+export async function getAuthentication(id) {
+  const { data } = await api.get(`/projects/${encodeURIComponent(id)}/authentication`);
+  return data.data;
+}
+
+export async function saveAuthentication(id, body) {
+  const { data } = await api.put(`/projects/${encodeURIComponent(id)}/authentication`, body);
+  return data.data;
+}
+
+export async function disableAuthentication(id) {
+  const { data } = await api.delete(`/projects/${encodeURIComponent(id)}/authentication`);
+  return data.data;
+}

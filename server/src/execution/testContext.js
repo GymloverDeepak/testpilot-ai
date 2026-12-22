@@ -6,10 +6,26 @@
 const MAX_LOG_ENTRIES = 300;
 const MAX_MESSAGE = 500;
 
-const clip = (text, max = MAX_MESSAGE) => {
+const clipText = (text, max = MAX_MESSAGE) => {
   const value = String(text ?? '').replace(/\s+/g, ' ').trim();
   return value.length > max ? `${value.slice(0, max - 1)}…` : value;
 };
+
+/**
+ * Returns a function that replaces every occurrence of the given secrets (and their
+ * URL-encoded forms) with "[hidden]". With no secrets it returns text unchanged.
+ */
+export function makeRedactor(secrets = []) {
+  const values = [...new Set(secrets.filter((s) => typeof s === 'string' && s.length >= 3).flatMap((s) => [s, encodeURIComponent(s)]))].sort(
+    (a, b) => b.length - a.length
+  );
+  if (!values.length) return (text) => text;
+  return (text) => {
+    let out = String(text ?? '');
+    for (const value of values) out = out.split(value).join('[hidden]');
+    return out;
+  };
+}
 
 /** Phrases quoted in an expected result, e.g. "the message 'Your cart is empty' is shown". */
 export function quotedPhrases(text) {
@@ -26,10 +42,13 @@ export function quotedPhrases(text) {
  * @param {object} testCase  the approved test case being executed (API shape)
  * @param {string} baseUrl   target origin, e.g. https://www.saucedemo.com
  */
-export function createTestContext(testCase, baseUrl) {
+export function createTestContext(testCase, baseUrl, { secrets = [] } = {}) {
   const started = Date.now();
   const logs = [];
   const checks = [];
+  // "With Authentication": configured credentials are replaced in every recorded message.
+  const redact = makeRedactor(secrets);
+  const clip = (text, max) => clipText(redact(text), max);
   const expected = String(testCase.expectedResult || '');
   // Verification steps ("Verify ... shows the order number") are expectations too.
   const steps = Array.isArray(testCase.testSteps) ? testCase.testSteps.join('\n') : '';
@@ -47,6 +66,9 @@ export function createTestContext(testCase, baseUrl) {
     testData,
     logs,
     checks,
+    redact,
+    /** Appends an already-recorded log entry (e.g. from the run's shared sign-in), redacted. */
+    addLog: (level, message) => log(level, message),
     /** True when the expected result or a test step mentions this (case-insensitive regex). */
     expects: (pattern) => pattern.test(expected) || pattern.test(steps),
     /** True when the test data mentions this. */

@@ -7,7 +7,7 @@ import Database from 'better-sqlite3';
 import env from '../config/env.js';
 
 // Each entry upgrades the schema by one version (tracked with PRAGMA user_version).
-const MIGRATIONS = [
+export const MIGRATIONS = [
   // Version 1: projects, repository analysis, documentation.
   `
   CREATE TABLE IF NOT EXISTS projects (
@@ -195,6 +195,56 @@ const MIGRATIONS = [
   );
   CREATE INDEX IF NOT EXISTS idx_report_exports_run ON report_exports (run_id);
   `,
+  // v6: Word (.docx) documentation. SQLite cannot alter a CHECK constraint, so the
+  // documents table is rebuilt (SQLite's documented 12-step procedure, with foreign
+  // keys off so document_texts rows are kept). Every row, ID and the AUTOINCREMENT
+  // counter are preserved; only the allowed MIME types change.
+  {
+    foreignKeysOff: true,
+    sql: `
+  CREATE TABLE documents_v6 (
+    id                    INTEGER PRIMARY KEY AUTOINCREMENT,
+    project_id            INTEGER NOT NULL REFERENCES projects (id) ON DELETE CASCADE,
+    original_filename     TEXT    NOT NULL,
+    stored_filename       TEXT    NOT NULL UNIQUE,
+    mime_type             TEXT    NOT NULL CHECK (mime_type IN ('application/pdf', 'text/plain', 'text/markdown',
+                                    'application/vnd.openxmlformats-officedocument.wordprocessingml.document')),
+    file_size             INTEGER NOT NULL CHECK (file_size > 0),
+    extracted_text_status TEXT    NOT NULL DEFAULT 'pending'
+                                  CHECK (extracted_text_status IN ('pending', 'completed', 'truncated', 'empty', 'failed')),
+    created_at            TEXT    NOT NULL
+  );
+  INSERT INTO documents_v6 (id, project_id, original_filename, stored_filename, mime_type, file_size, extracted_text_status, created_at)
+    SELECT id, project_id, original_filename, stored_filename, mime_type, file_size, extracted_text_status, created_at FROM documents;
+  -- Keep the ID counter: IDs of deleted documents are never reused.
+  DELETE FROM sqlite_sequence WHERE name = 'documents_v6';
+  INSERT INTO sqlite_sequence (name, seq)
+    SELECT 'documents_v6', MAX(COALESCE((SELECT seq FROM sqlite_sequence WHERE name = 'documents'), 0),
+                               COALESCE((SELECT MAX(id) FROM documents_v6), 0));
+  DROP TABLE documents;
+  ALTER TABLE documents_v6 RENAME TO documents;
+  CREATE INDEX IF NOT EXISTS idx_documents_project_id ON documents (project_id);
+  `,
+  },
+
+  // v7: optional login settings per project ("With Authentication" mode). A row exists only
+  // when authentication is enabled; projects without a row keep the existing behaviour.
+  // Username and password are stored encrypted (AES-256-GCM, utils/credentialCrypto.js),
+  // never in plaintext. Additive only: no existing table or row is changed.
+  `
+  CREATE TABLE IF NOT EXISTS project_auth_settings (
+    project_id          INTEGER PRIMARY KEY REFERENCES projects (id) ON DELETE CASCADE,
+    login_url           TEXT    NOT NULL,
+    username_encrypted  TEXT    NOT NULL,
+    password_encrypted  TEXT    NOT NULL,
+    username_selector   TEXT,
+    password_selector   TEXT,
+    submit_selector     TEXT,
+    success_check       TEXT,
+    created_at          TEXT    NOT NULL,
+    updated_at          TEXT    NOT NULL
+  );
+  `,
 ];
 
 let db = null;
@@ -213,10 +263,22 @@ export function initDatabase() {
 
   const currentVersion = db.pragma('user_version', { simple: true });
   for (let version = currentVersion; version < MIGRATIONS.length; version++) {
-    db.transaction(() => {
-      db.exec(MIGRATIONS[version]);
-      db.pragma(`user_version = ${version + 1}`);
-    })();
+    const migration = typeof MIGRATIONS[version] === 'string' ? { sql: MIGRATIONS[version] } : MIGRATIONS[version];
+    // Table rebuilds need foreign keys off (it cannot change inside a transaction);
+    // integrity is checked before commit and enforcement is switched back on after.
+    if (migration.foreignKeysOff) db.pragma('foreign_keys = OFF');
+    try {
+      db.transaction(() => {
+        db.exec(migration.sql);
+        if (migration.foreignKeysOff) {
+          const problems = db.pragma('foreign_key_check');
+          if (problems.length) throw new Error(`Migration ${version + 1} would break ${problems.length} foreign key reference(s).`);
+        }
+        db.pragma(`user_version = ${version + 1}`);
+      })();
+    } finally {
+      if (migration.foreignKeysOff) db.pragma('foreign_keys = ON');
+    }
   }
 
   // A generation still "running" at startup was interrupted by a server stop.

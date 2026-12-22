@@ -557,6 +557,8 @@ export default {
   id: 'saucedemo',
   name: 'SauceDemo',
   browser: 'chromium',
+  /** Signs in with the published demo accounts itself: project login settings are not used. */
+  ownsSignIn: true,
   /** Only https://www.saucedemo.com (and the bare domain). */
   matchesUrl(url) {
     try {
